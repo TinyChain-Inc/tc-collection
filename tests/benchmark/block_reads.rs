@@ -1,14 +1,13 @@
-//! Resident block-size controls with real transactional histories. Native traffic
-//! and retained node bytes are not observed by this production-library adapter.
+//! Resident block-size controls with real transactional histories.
 
 use std::time::Instant;
 
 use futures::{FutureExt, TryStreamExt};
 use number_general::{FloatType, Number, NumberType};
-use tc_collection::tensor::AxisRange;
 use tc_ir::{Transact, Transaction};
 
 use super::{StorageContext, Tensor, TensorSchema, Txn, id, record, setup};
+use crate::tensor::AxisRange;
 
 async fn scan(tensor: &Tensor<Txn>, expected: &[f64]) {
     let mut values = tensor.elements(id(40)).await.unwrap();
@@ -86,7 +85,7 @@ pub(super) async fn run() {
                 .unwrap();
 
                 let dir = txn.subcontext_unique().context().await.unwrap();
-                let tensor = Tensor::<Txn>::create(dir, schema, capacity)
+                let tensor = crate::tensor::fixture::create::<Txn>(dir, schema, capacity)
                     .boxed()
                     .await
                     .unwrap();

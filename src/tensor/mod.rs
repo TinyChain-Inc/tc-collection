@@ -2,8 +2,8 @@
 
 use std::fmt;
 
-use fensor::TensorGeometry;
-pub use fensor::{Axes, AxisRange, Layout, Range, Shape};
+use fensor::Layout;
+pub use fensor::{Axes, AxisRange, Range, Shape};
 use freqfs::DirLock;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -49,26 +49,26 @@ mod macros;
 
 tensor_dtypes!($;
     integers [
-        U8: u8 => NumberType::UInt(number_general::UIntType::U8), dense_u8;
-        U16: u16 => NumberType::UInt(number_general::UIntType::U16), dense_u16;
-        U32: u32 => NumberType::UInt(number_general::UIntType::U32), dense_u32;
-        U64: u64 => NumberType::UInt(number_general::UIntType::U64), dense_u64;
-        I8: i8 => NumberType::Int(number_general::IntType::I8), dense_i8;
-        I16: i16 => NumberType::Int(number_general::IntType::I16), dense_i16;
-        I32: i32 => NumberType::Int(number_general::IntType::I32), dense_i32;
-        I64: i64 => NumberType::Int(number_general::IntType::I64), dense_i64;
+        U8: u8 => NumberType::UInt(number_general::UIntType::U8),
+        U16: u16 => NumberType::UInt(number_general::UIntType::U16),
+        U32: u32 => NumberType::UInt(number_general::UIntType::U32),
+        U64: u64 => NumberType::UInt(number_general::UIntType::U64),
+        I8: i8 => NumberType::Int(number_general::IntType::I8),
+        I16: i16 => NumberType::Int(number_general::IntType::I16),
+        I32: i32 => NumberType::Int(number_general::IntType::I32),
+        I64: i64 => NumberType::Int(number_general::IntType::I64),
     ]
     floats [
-        F32: f32 => NumberType::Float(number_general::FloatType::F32), dense_f32;
-        F64: f64 => NumberType::Float(number_general::FloatType::F64), dense_f64;
+        F32: f32 => NumberType::Float(number_general::FloatType::F32),
+        F64: f64 => NumberType::Float(number_general::FloatType::F64),
     ]
     complex [
         #[cfg(feature = "complex")]
         C32: fensor::complex::Complex32 =>
-            NumberType::Complex(number_general::ComplexType::C32), dense_c32;
+            NumberType::Complex(number_general::ComplexType::C32),
         #[cfg(feature = "complex")]
         C64: fensor::complex::Complex64 =>
-            NumberType::Complex(number_general::ComplexType::C64), dense_c64;
+            NumberType::Complex(number_general::ComplexType::C64),
     ]
 );
 
@@ -97,7 +97,7 @@ impl<Txn: StorageContext> Tensor<Txn> {
         dispatch!(self, value => value.shape())
     }
 
-    pub fn layout(&self) -> Layout {
+    pub(crate) fn layout(&self) -> Layout {
         dispatch!(self, value => value.layout())
     }
 
@@ -131,7 +131,11 @@ impl<Txn: StorageContext> Tensor<Txn> {
         )
     }
 
-    pub async fn create(
+    pub(crate) async fn create(dir: DirLock<Txn::File>, schema: TensorSchema) -> TCResult<Self> {
+        Self::create_with_capacity(dir, schema, fensor::MAX_BLOCK_CAPACITY).await
+    }
+
+    async fn create_with_capacity(
         dir: DirLock<Txn::File>,
         schema: TensorSchema,
         max_capacity: usize,
@@ -141,7 +145,7 @@ impl<Txn: StorageContext> Tensor<Txn> {
         Ok(data)
     }
 
-    pub async fn load(dir: DirLock<Txn::File>, schema: TensorSchema) -> TCResult<Self> {
+    pub(crate) async fn load(dir: DirLock<Txn::File>, schema: TensorSchema) -> TCResult<Self> {
         let tensor = dtype_factory!(schema.dtype(), T => TensorBase::<Txn, T>::load(dir).await?,
             dtype => return Err(TCError::bad_request(format!("unsupported Tensor dtype {dtype}"))));
 
@@ -151,8 +155,6 @@ impl<Txn: StorageContext> Tensor<Txn> {
 
         Ok(tensor)
     }
-
-    dense_literals!();
 
     pub async fn fill(&self, txn: &Txn, number: Number) -> TCResult<()> {
         dispatch!(self, value => value.base()?.fill(txn, checked_value(number)?).await)
@@ -281,3 +283,7 @@ impl<Txn: crate::StorageContext> crate::Restore for Tensor<Txn> {
 #[cfg(test)]
 #[path = "../../tests/unit/tensor/tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/tensor/fixture.rs"]
+pub(crate) mod fixture;

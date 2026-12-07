@@ -25,144 +25,68 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
     }
 }
 
-unary_handler! {
-    Mt => mt,
-    Diag => diag,
-    #[cfg(feature = "complex")]
-    Mh => mh,
-    #[cfg(feature = "complex")]
-    Fft => fft,
-    #[cfg(feature = "complex")]
-    Ifft => ifft,
-    #[cfg(feature = "complex")]
-    Fft2 => fft2,
-    #[cfg(feature = "complex")]
-    Ifft2 => ifft2,
+macro_rules! get_handler {
+    ($handler:ident, |$state:ident, $tensor:ident, $txn:ident, $key:ident| $body:block) => {
+        pub(super) struct $handler<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+
+        impl<'a, $state: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, $state>
+            for $handler<'a, Txn>
+        {
+            fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, $state>>
+            where
+                'txn: 'a,
+            {
+                Some(Box::new(move |$txn, $key| {
+                    Box::pin(async move {
+                        let $tensor = self.0;
+                        $body
+                    })
+                }))
+            }
+        }
+    };
 }
 
-pub(super) struct Reshape<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+get_handler!(Reshape, |S, tensor, _txn, key| {
+    Ok(state(tensor.clone().reshape(shape(S::from(key))?)?))
+});
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Reshape<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = txn;
-                Ok(state(self.0.clone().reshape(shape(S::from(key))?)?))
-            })
-        }))
-    }
-}
+get_handler!(Broadcast, |S, tensor, _txn, key| {
+    Ok(state(tensor.clone().broadcast(shape(S::from(key))?)?))
+});
 
-pub(super) struct Broadcast<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+get_handler!(ExpandDims, |S, tensor, _txn, key| {
+    let key = S::from(key);
+    let axes = if key.is_none() {
+        vec![tensor.shape().len()]
+    } else {
+        axes(key)?
+    };
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Broadcast<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = txn;
-                Ok(state(self.0.clone().broadcast(shape(S::from(key))?)?))
-            })
-        }))
-    }
-}
+    Ok(state(tensor.clone().unsqueeze(axes.into_iter().collect())?))
+});
 
-pub(super) struct ExpandDims<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+get_handler!(Squeeze, |S, tensor, _txn, key| {
+    Ok(state(
+        tensor
+            .clone()
+            .squeeze(axes(S::from(key))?.into_iter().collect())?,
+    ))
+});
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for ExpandDims<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = txn;
-                let key = S::from(key);
-                let axes = if key.is_none() {
-                    vec![self.0.shape().len()]
-                } else {
-                    axes(key)?
-                };
+get_handler!(Flip, |S, tensor, _txn, key| {
+    let axes = axes(S::from(key))?;
+    let [axis] = axes.as_slice() else {
+        return Err(TCError::bad_request("flip requires exactly one axis"));
+    };
 
-                Ok(state(self.0.clone().unsqueeze(axes.into_iter().collect())?))
-            })
-        }))
-    }
-}
+    Ok(state(tensor.clone().flip(*axis)?))
+});
 
-pub(super) struct Squeeze<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
-
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Squeeze<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = txn;
-                Ok(state(
-                    self.0
-                        .clone()
-                        .squeeze(axes(S::from(key))?.into_iter().collect())?,
-                ))
-            })
-        }))
-    }
-}
-
-pub(super) struct Flip<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
-
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Flip<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = txn;
-                let axes = axes(S::from(key))?;
-                let [axis] = axes.as_slice() else {
-                    return Err(TCError::bad_request("flip requires exactly one axis"));
-                };
-
-                Ok(state(self.0.clone().flip(*axis)?))
-            })
-        }))
-    }
-}
-
-pub(super) struct Cast<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
-
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Cast<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let dtype = dtype(S::from(key).into_value()?)?;
-                Ok(state(self.0.cast(txn.id(), dtype).await?))
-            })
-        }))
-    }
-}
+get_handler!(Cast, |S, tensor, txn, key| {
+    let dtype = dtype(S::from(key).into_value()?)?;
+    Ok(state(tensor.cast(txn.id(), dtype).await?))
+});
 
 pub(super) struct Transpose<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
 
@@ -204,48 +128,16 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
     }
 }
 
-pub(super) struct AsDense<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
-
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for AsDense<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                if !S::from(key).is_none() {
-                    return Err(TCError::bad_request("as_dense expects no key"));
-                }
-
-                Ok(state(self.0.as_dense(txn.id()).await?))
-            })
-        }))
+get_handler!(AsDense, |S, tensor, txn, key| {
+    if !S::from(key).is_none() {
+        return Err(TCError::bad_request("as_dense expects no key"));
     }
-}
 
-pub(super) struct Copy<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+    Ok(state(tensor.as_dense(txn.id()).await?))
+});
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Copy<'a, Txn>
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                let _ = key;
-                Ok(state(
-                    crate::tensor::Tensor::copy_from(
-                        txn,
-                        txn.subcontext_unique().context().await?,
-                        self.0,
-                    )
-                    .await?,
-                ))
-            })
-        }))
-    }
-}
+get_handler!(Copy, |S, tensor, txn, _key| {
+    Ok(state(
+        Tensor::copy_from(txn, txn.subcontext_unique().context().await?, tensor).await?,
+    ))
+});

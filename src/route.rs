@@ -36,23 +36,6 @@ pub trait CollectionState:
     fn is_none(&self) -> bool;
 }
 
-impl<S, Txn> tc_ir::Route<S> for Collection<Txn>
-where
-    S: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
-{
-    fn route<'a>(
-        &'a self,
-        path: &[pathlink::PathSegment],
-    ) -> Option<Box<dyn tc_ir::Handler<'a, S> + 'a>> {
-        match self {
-            Self::BTree(view) => tc_ir::Route::route(view.as_ref(), path),
-            Self::Table(table) => tc_ir::Route::route(table.as_ref(), path),
-            Self::Tensor(tensor) => tc_ir::Route::route(tensor, path),
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "../tests/unit/route/tests.rs"]
 mod tests;

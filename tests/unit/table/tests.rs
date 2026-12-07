@@ -248,7 +248,7 @@ async fn commit_promotes_pending_to_committed() {
         );
 
         let mut result = table
-            .rows(tx(10), Range::default(), vec![], false)
+            .rows(tx(10), Range::default(), &[], false)
             .await
             .unwrap();
 
@@ -367,76 +367,6 @@ async fn finalize_merges_committed_into_canon() {
         );
 
         assert_eq!(table.finalized().unwrap(), Some(tx(10)));
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn duplicate_commit_is_idempotent_table() {
-    Box::pin(async {
-        let root = init_root("duplicate-commit-table");
-        let (persistent, txn) = load_roots(&root);
-        let table = PersistentTable::<TestTxn>::try_new(persistent, simple_schema())
-            .await
-            .unwrap();
-
-        table
-            .upsert_row(
-                &txn.with_id(tx(10)),
-                vec![Value::from(42_u64)],
-                vec![Value::from("x")],
-            )
-            .await
-            .expect("upsert row");
-
-        table.commit(tx(10)).await.expect("commit");
-        table.commit(tx(10)).await.expect("commit");
-        table.finalize(&tx(10)).await.expect("finalize");
-
-        assert!(
-            table
-                .read_row(tx(11), &[Value::from(42_u64)])
-                .await
-                .unwrap()
-                .is_some(),
-            "row should be visible after duplicate commit"
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn stale_finalize_is_noop_table() {
-    Box::pin(async {
-        let root = init_root("stale-finalize-table");
-        let (persistent, txn) = load_roots(&root);
-        let table = PersistentTable::<TestTxn>::try_new(persistent, simple_schema())
-            .await
-            .unwrap();
-
-        table
-            .upsert_row(
-                &txn.with_id(tx(10)),
-                vec![Value::from(1_u64)],
-                vec![Value::from("x")],
-            )
-            .await
-            .expect("upsert row");
-
-        table.commit(tx(10)).await.expect("commit");
-        table.finalize(&tx(10)).await.expect("finalize");
-
-        table.finalize(&tx(9)).await.expect("stale finalize no-op");
-
-        assert_eq!(table.finalized().unwrap(), Some(tx(10)));
-        assert!(
-            table
-                .read_row(tx(11), &[Value::from(1_u64)])
-                .await
-                .unwrap()
-                .is_some(),
-            "row should still be visible after stale finalize"
-        );
     })
     .await;
 }
@@ -617,7 +547,7 @@ async fn committed_is_visible_in_txn_order_table() {
             let error = table.read_row(stale, &[1_u64.into()]).await.unwrap_err();
             assert_eq!(error.message(), txn_lock::Error::Outdated.to_string());
             let error = table
-                .rows(stale, Range::default(), Vec::new(), false)
+                .rows(stale, Range::default(), &[], false)
                 .await
                 .err()
                 .expect("finalized history is unavailable");
@@ -790,14 +720,12 @@ async fn streamed_rows_match_materialized_table() {
             .await
             .expect("delete key 3");
 
-        let mut streamed = Vec::new();
-        table
-            .for_each_row_in_order(tx(11), super::Range::default(), &[], false, |row| {
-                streamed.push(row.into_vec());
-            })
+        let rows = table
+            .rows(tx(11), Range::default(), &[], false)
             .await
             .unwrap();
 
+        let streamed = collect_rows(rows).await;
         assert_eq!(
             streamed,
             vec![
@@ -1005,14 +933,12 @@ async fn composite_key_upsert_and_read() {
         table.commit(tx(10)).await.expect("commit");
         table.finalize(&tx(10)).await.expect("finalize");
 
-        let mut streamed = Vec::new();
-        table
-            .for_each_row_in_order(tx(11), super::Range::default(), &[], false, |row| {
-                streamed.push(row.into_vec())
-            })
+        let rows = table
+            .rows(tx(11), Range::default(), &[], false)
             .await
             .unwrap();
 
+        let streamed = collect_rows(rows).await;
         assert_eq!(streamed.len(), 1);
         assert_eq!(
             streamed[0],
@@ -1095,80 +1021,19 @@ async fn large_scan_completes_under_timeout_table() {
         table.commit(tx(20)).await.expect("commit");
         table.finalize(&tx(20)).await.expect("finalize");
 
-        let mut seen = 0_u64;
-        timeout(Duration::from_secs(10), async {
+        let seen = timeout(Duration::from_secs(10), async {
             table
-                .for_each_row_in_order(tx(21), super::Range::default(), &[], false, |_| {
-                    seen += 1;
-                })
+                .rows(tx(21), Range::default(), &[], false)
                 .await
-                .unwrap();
+                .unwrap()
+                .try_count()
+                .await
+                .unwrap()
         })
         .await
         .expect("large scan should finish in bounded time");
 
-        assert_eq!(seen, 2_000_u64);
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn repeated_rollback_and_finalize_are_idempotent_table() {
-    Box::pin(async {
-        let root = init_root("repeated-lifecycle-table");
-        let (persistent, txn) = load_roots(&root);
-        let table = PersistentTable::<TestTxn>::try_new(persistent, simple_schema())
-            .await
-            .unwrap();
-
-        table
-            .upsert_row(
-                &txn.with_id(tx(92)),
-                vec![Value::from(1_u64)],
-                vec![Value::from("rollback")],
-            )
-            .await
-            .expect("insert key for rollback");
-
-        table.rollback(&tx(92)).await.expect("rollback");
-        table
-            .rollback(&tx(92))
-            .await
-            .expect("second rollback no-op");
-
-        table
-            .upsert_row(
-                &txn.with_id(tx(93)),
-                vec![Value::from(2_u64)],
-                vec![Value::from("finalize")],
-            )
-            .await
-            .expect("insert key for finalize");
-
-        table.commit(tx(93)).await.expect("commit");
-
-        table.finalize(&tx(93)).await.expect("finalize");
-        table
-            .finalize(&tx(93))
-            .await
-            .expect("second finalize no-op");
-
-        assert_eq!(table.finalized().unwrap(), Some(tx(93)));
-        assert!(
-            table
-                .read_row(tx(94), &[Value::from(2_u64)])
-                .await
-                .unwrap()
-                .is_some()
-        );
-
-        assert!(
-            table
-                .read_row(tx(94), &[Value::from(1_u64)])
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert_eq!(seen, 2_000);
     })
     .await;
 }
@@ -1676,12 +1541,12 @@ async fn unsupported_range_fails_closed_table() {
         // A range on a non-existent column cannot be supported by any index
         // and must fail closed.
         let range = range_eq("nonexistent", Value::from(42_u64));
-        let result = table.rows(tx(11), range, vec![], false).await;
+        let result = table.rows(tx(11), range, &[], false).await;
         assert!(result.is_err(), "unsupported range should fail closed");
 
         // Similarly, ordering by a non-existent column must fail closed.
         let result = table
-            .rows(tx(11), Range::default(), vec![id("nonexistent")], false)
+            .rows(tx(11), Range::default(), &[id("nonexistent")], false)
             .await;
 
         assert!(result.is_err(), "unsupported order should fail closed");
@@ -1690,12 +1555,7 @@ async fn unsupported_range_fails_closed_table() {
         let mut range = range_in("id", Value::from(0_u64), Value::from(3_u64)).into_inner();
         range.insert(id("label"), ColumnRange::Eq(Value::from("alpha")));
         let range = Range::from_iter(range);
-        assert!(
-            table
-                .rows(tx(11), range.clone(), vec![], false)
-                .await
-                .is_err()
-        );
+        assert!(table.rows(tx(11), range.clone(), &[], false).await.is_err());
 
         assert!(table.truncate(&txn.with_id(tx(11)), range).await.is_err());
         table
@@ -1705,7 +1565,7 @@ async fn unsupported_range_fails_closed_table() {
 
         let supported = range_in("id", Value::from(0_u64), Value::from(3_u64));
         let rows = table
-            .rows(tx(12), supported, vec![id("id")], false)
+            .rows(tx(12), supported, &[id("id")], false)
             .await
             .unwrap();
 
@@ -1716,7 +1576,7 @@ async fn unsupported_range_fails_closed_table() {
 
         assert!(
             table
-                .rows(tx(12), Range::default(), vec![id("label")], false)
+                .rows(tx(12), Range::default(), &[id("label")], false)
                 .await
                 .is_err()
         );
@@ -2671,7 +2531,7 @@ async fn finalization_preserves_future_read_snapshots() {
 
             table.commit(tx(n)).await.unwrap();
             let stream = table
-                .rows(tx(n + 1), Range::default(), Vec::new(), false)
+                .rows(tx(n + 1), Range::default(), &[], false)
                 .await
                 .unwrap();
 
@@ -2830,7 +2690,7 @@ async fn multi_column_partial_overlap_blocking_behavior_table() {
 
             // Even a filtered scan currently reserves the whole table.
             let rows = table
-                .rows(tx(90), range_eq("part_a", 1_u64.into()), vec![], false)
+                .rows(tx(90), range_eq("part_a", 1_u64.into()), &[], false)
                 .await
                 .unwrap();
 
@@ -3045,7 +2905,7 @@ async fn snapshot_scan_is_coherent_under_concurrent_commits_table() {
             let table = table.clone();
             tokio::spawn(async move {
                 let mut rows = table
-                    .rows(tx(31), Range::default(), vec![], false)
+                    .rows(tx(31), Range::default(), &[], false)
                     .await
                     .unwrap();
 
@@ -3209,14 +3069,9 @@ async fn creation_and_storage_failures_are_errors() {
     assert!(table.contains_row(tx(1), &key).await.is_err());
     assert!(table.count(tx(1)).await.is_err());
     assert!(table.is_empty(tx(1)).await.is_err());
-    assert!(
-        table
-            .for_each_row_in_order(tx(1), Range::default(), &[], false, |_| panic!(
-                "missing root yielded a row"
-            ))
-            .await
-            .is_err()
-    );
+    if let Ok(mut rows) = table.rows(tx(1), Range::default(), &[], false).await {
+        assert!(rows.try_next().await.is_err());
+    }
 
     drop(table);
     drop(primary);
@@ -3406,10 +3261,10 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
             .await
             .unwrap();
 
-        let order = vec![id("ref_id")];
+        let order = [id("ref_id")];
         for reverse in [false, true] {
             let rows = table
-                .rows(tx(11), Range::default(), order.clone(), reverse)
+                .rows(tx(11), Range::default(), &order, reverse)
                 .await
                 .unwrap()
                 .try_collect::<Vec<_>>()
@@ -3438,7 +3293,7 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
         let matching = range_eq("ref_id", 10_u64.into());
         let obsolete = range_eq("ref_id", 20_u64.into());
         let rows = table
-            .rows(tx(11), matching.clone(), Vec::new(), false)
+            .rows(tx(11), matching.clone(), &[], false)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -3471,7 +3326,7 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
         // An unpolled query releases both native layer capabilities and its permit.
         drop(
             table
-                .rows(tx(11), matching.clone(), order.clone(), false)
+                .rows(tx(11), matching.clone(), &order, false)
                 .await
                 .unwrap(),
         );
@@ -3531,7 +3386,7 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
         ];
 
         let rows = table
-            .rows(tx(13), matching.clone(), order.clone(), false)
+            .rows(tx(13), matching.clone(), &order, false)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -3551,7 +3406,7 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
                 .unwrap();
 
         let rows = table
-            .rows(tx(13), matching, order, false)
+            .rows(tx(13), matching, &order, false)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -3625,7 +3480,7 @@ async fn layered_queries_follow_the_complete_supporting_index_order() {
             .unwrap();
 
         table.commit(tx(12)).await.unwrap();
-        for order in [Vec::new(), vec![id("ref_id")]] {
+        for order in [&[][..], &[id("ref_id")][..]] {
             for reverse in [false, true] {
                 let mut expected: Vec<Value> =
                     vec![3_u64.into(), 2_u64.into(), 1_u64.into(), 4_u64.into()];
@@ -3635,12 +3490,7 @@ async fn layered_queries_follow_the_complete_supporting_index_order() {
                 }
 
                 let rows = table
-                    .rows(
-                        tx(13),
-                        range_eq("ref_id", 10_u64.into()),
-                        order.clone(),
-                        reverse,
-                    )
+                    .rows(tx(13), range_eq("ref_id", 10_u64.into()), order, reverse)
                     .await
                     .unwrap()
                     .try_collect::<Vec<_>>()
@@ -3660,7 +3510,7 @@ async fn layered_queries_follow_the_complete_supporting_index_order() {
             .rows(
                 tx(13),
                 range_eq("ref_id", 10_u64.into()),
-                vec![id("ref_id")],
+                &[id("ref_id")],
                 false,
             )
             .await

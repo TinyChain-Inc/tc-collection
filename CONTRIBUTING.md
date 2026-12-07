@@ -99,7 +99,7 @@ CARGO_BUILD_JOBS=1 cargo test --lib btree::tests
 CARGO_BUILD_JOBS=1 cargo test --lib table::tests
 CARGO_BUILD_JOBS=1 cargo test --lib stream::overlay::tests
 CARGO_BUILD_JOBS=1 cargo test --lib typed_literal_declarations_preserve_dtype_and_validation --features complex
-CARGO_BUILD_JOBS=1 cargo check --features benchmarks --test tensor_benchmark
+CARGO_BUILD_JOBS=1 cargo check --features benchmarks --tests
 ```
 
 Reuse the shared target and keep compiler settings consistent between sessions.
@@ -148,16 +148,14 @@ operations: Table scans reserve the whole table, point operations reserve keys,
 and Tensor selections reserve logical-block intervals. Keep overlap semantics in
 `txn_lock` tests and verify range mapping and permit ownership here.
 
-Timing workloads live in the opt-in `tensor_benchmark` integration target, which
-links the production library without unit-test instrumentation. The ordinary
-suite retains private structural, corruption, and transaction assertions. Tensor
-unit tests and benchmarks share their caller-owned storage fixture and automatic
-temporary-directory cleanup.
+Timing workloads run as opt-in library benchmarks with access to private storage
+fixtures and explicit block sizing. Tensor unit tests and benchmarks share their
+caller-owned storage fixture and automatic temporary-directory cleanup.
 
 ```bash
-cargo test --release --features benchmarks --test tensor_benchmark -- --ignored --nocapture
-COLLECTION_BENCH_SUITE=overlay cargo test --release --features benchmarks --test tensor_benchmark -- --ignored --nocapture
-COLLECTION_BENCH_SUITE=restoration cargo test --release --features benchmarks --test tensor_benchmark -- --ignored --nocapture
+cargo test --release --features benchmarks --lib tensor_benchmark::benchmark -- --ignored --nocapture
+COLLECTION_BENCH_SUITE=overlay cargo test --release --features benchmarks --lib tensor_benchmark::benchmark -- --ignored --nocapture
+COLLECTION_BENCH_SUITE=restoration cargo test --release --features benchmarks --lib tensor_benchmark::benchmark -- --ignored --nocapture
 ```
 
 `COLLECTION_BENCH_CACHE_BYTES` selects the benchmark fixture's cache budget;
@@ -166,13 +164,9 @@ This small resident target permits eviction in larger workloads while keeping
 fixture memory modest; it is a reproducible pressure baseline, not a tuned optimum.
 Use the same value for both paired builds and record it with the results.
 A 64 MiB run provides a larger-cache comparison; verify its measured cache
-behavior before treating it as a fully resident control. The separate Tensor
-materialization ceiling is 64 KiB and does not limit streamed logical size.
-General storage fixtures use a 16 MiB resident target and a separate 256 MiB
-materialization ceiling so ordinary tests do not incidentally test admission.
-Boundary tests override these policies. None of these defaults claims an exact
-working-set threshold; workload, payload geometry, metadata, and platform affect
-the retained footprint.
+behavior before treating it as a fully resident control. General storage fixtures
+use a 16 MiB resident target. Boundary tests override the cache target. Workload,
+payload geometry, metadata, and platform affect the retained footprint.
 
 Available suites are `finalization`, `mutation`, `assignment`, `construction`,
 `restoration`, `overlay`, `reads`, `integrity`, `zero_replacements`, and
@@ -218,7 +212,7 @@ For these block controls, use the same adequately provisioned cache for both
 builds:
 
 ```bash
-COLLECTION_BENCH_CACHE_BYTES=67108864 COLLECTION_BENCH_SUITE=block_reads RAYON_NUM_THREADS=4 CARGO_BUILD_JOBS=1 cargo test --release --features benchmarks --test tensor_benchmark -- --ignored --nocapture
+COLLECTION_BENCH_CACHE_BYTES=67108864 COLLECTION_BENCH_SUITE=block_reads RAYON_NUM_THREADS=4 CARGO_BUILD_JOBS=1 cargo test --release --features benchmarks --lib tensor_benchmark::benchmark -- --ignored --nocapture
 ```
 
 The entrypoint explicitly uses one Tokio worker, including when the comparison
@@ -237,12 +231,12 @@ the correctness suite.
 
 ## Test ownership
 
-The opt-in `persistence_benchmark` target measures visible-history reads and
+The opt-in `persistence_benchmark` measures visible-history reads and
 scans, native materialization and semantic hashing, cold loads followed by a
 mutation, and stream release during finalization:
 
 ```bash
-PERSISTENCE_BENCH_SUITE=all cargo test --release --features benchmarks --test persistence_benchmark -- --ignored --nocapture
+PERSISTENCE_BENCH_SUITE=all cargo test --release --features benchmarks --lib persistence_benchmark::benchmark -- --ignored --nocapture
 ```
 
 Suites are `history`, `capture`, `load`, and `slow_reader`. History scans have a
@@ -254,6 +248,8 @@ assert semantic hash equality; timings never determine correctness.
 History also reports `retained_writes`, the time spent mutating and committing
 the retained versions. Compare this with scan costs: Table's first write captures
 the original row, so reducing read amplification can increase write setup cost.
+The `partial_finalize` record covers finalizing the older half of the retained
+versions while newer commits stay visible.
 
 Keep production implementations in `src/`, integration targets in `tests/`,
 private unit tests in `tests/unit/`, and shared fixtures in `tests/common/`.

@@ -37,11 +37,17 @@ impl<Txn: crate::StorageContext> BTree<Txn> {
         self.persistent()?.delete_row(txn, key).await
     }
 
-    pub async fn create(dir: freqfs::DirLock<Txn::File>, schema: BTreeSchema) -> TCResult<Self> {
+    pub(crate) async fn create(
+        dir: freqfs::DirLock<Txn::File>,
+        schema: BTreeSchema,
+    ) -> TCResult<Self> {
         Ok(Self::File(BTreeBase::try_with_schema(dir, schema).await?))
     }
 
-    pub async fn load(dir: freqfs::DirLock<Txn::File>, schema: BTreeSchema) -> TCResult<Self> {
+    pub(crate) async fn load(
+        dir: freqfs::DirLock<Txn::File>,
+        schema: BTreeSchema,
+    ) -> TCResult<Self> {
         Ok(Self::File(Box::pin(BTreeBase::load(dir, schema)).await?))
     }
 

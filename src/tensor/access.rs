@@ -30,33 +30,6 @@ where
     Expression(Box<TensorExpression<T>>, TxnId),
 }
 
-impl<Txn: StorageContext, T: TensorElement> TensorGeometry for TensorAccess<Txn, T>
-where
-    Txn::File: TensorFileEntry<T>,
-{
-    type DType = T;
-
-    fn dtype(&self) -> fensor::NumberType {
-        T::dtype()
-    }
-
-    fn shape(&self) -> &[u64] {
-        match &self.source {
-            Source::Base(owner) => owner.shape(),
-            Source::Geometry(view) => view.shape(),
-            Source::Expression(expr, _) => expr.shape(),
-        }
-    }
-
-    fn layout(&self) -> Layout {
-        match &self.source {
-            Source::Base(owner) => owner.layout(),
-            Source::Geometry(view) => view.layout(),
-            Source::Expression(expr, _) => expr.layout(),
-        }
-    }
-}
-
 macro_rules! transform {
     ($method:ident, $arg:ident, $ty:ty) => {
         pub(super) fn $method(self, $arg: $ty) -> TCResult<Self> {
@@ -78,6 +51,34 @@ impl<Txn: StorageContext, T: TensorElement> TensorAccess<Txn, T>
 where
     Txn::File: TensorFileEntry<T>,
 {
+    pub(super) fn dtype(&self) -> fensor::NumberType {
+        T::dtype()
+    }
+
+    pub(super) fn shape(&self) -> &[u64] {
+        match &self.source {
+            Source::Base(owner) => owner.shape(),
+            Source::Geometry(view) => view.shape(),
+            Source::Expression(expr, _) => expr.shape(),
+        }
+    }
+
+    pub(super) fn layout(&self) -> Layout {
+        match &self.source {
+            Source::Base(owner) => owner.layout(),
+            Source::Geometry(view) => view.layout(),
+            Source::Expression(expr, _) => expr.layout(),
+        }
+    }
+
+    pub(super) fn size(&self) -> fensor::Result<u64> {
+        match &self.source {
+            Source::Base(owner) => owner.size(),
+            Source::Geometry(view) => view.size(),
+            Source::Expression(expr, _) => expr.size(),
+        }
+    }
+
     pub(super) fn computed(expression: TensorExpression<T>, id: TxnId) -> Self {
         Self {
             source: Source::Expression(Box::new(expression), id),

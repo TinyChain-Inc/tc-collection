@@ -6,38 +6,67 @@ use tc_value::{NumberType, Value, ValueType};
 
 use super::*;
 use crate::btree::{BTree, BTreeColumnSchema, BTreeSchema};
-use crate::test::{TestTxn, init_root, load_roots, tx};
+use crate::test::{TempRoot, TestTxn, init_root, load_roots, tx};
+
+type File = crate::PersistentFile;
+type BlockRange = std::ops::Range<u64>;
+
+struct Delta(Arc<storage::Allocation<File>>);
+
+impl NativeDelta for Delta {
+    type File = File;
+
+    fn allocation(&self) -> &Arc<storage::Allocation<File>> {
+        &self.0
+    }
+
+    async fn units(&self) -> io::Result<u64> {
+        Ok(1)
+    }
+}
+
+async fn initialized_store(name: &str) -> (Arc<TempRoot>, Arc<storage::Store<File>>) {
+    let root = init_root(name);
+    let (dir, _) = load_roots(&root);
+    let store = storage::Store::create(dir).await.unwrap();
+    store.initialize().await.unwrap();
+    (root, store)
+}
 
 #[tokio::test]
 async fn cancelled_replay_releases_its_exact_id_exemption() {
+    let (_root, store) = initialized_store("cancelled-replay").await;
+    let semaphore = Semaphore::<_, _, BlockRange>::new(collate::Collator::<u64>::default());
     let versions = Versions::new();
     let older = tx(1);
     versions
-        .pending(tx(3), || async { Ok(Arc::new(())) })
+        .pending(tx(3), || async {
+            Ok(Arc::new(Delta(store.allocate().await?)))
+        })
         .await
         .unwrap();
-    versions.commit(tx(3), || Ok(())).unwrap();
+    versions
+        .commit_durable(&store, &semaphore, tx(3))
+        .await
+        .unwrap();
 
     {
-        let replay = versions.recover(
-            older,
-            || async {
-                versions.reserve_ordered_write(older, || Ok(()))?;
-                let error = versions
-                    .reserve_ordered_write(tx(2), || Ok(()))
-                    .unwrap_err();
-                assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
-                std::future::pending().await
-            },
-            || async { panic!("cancelled replay cannot commit") },
-        );
+        let replay = versions.recover(&store, &semaphore, older, || async {
+            let _permit = versions.try_write(&semaphore, older, 0..1)?;
+            let error = versions.try_write(&semaphore, tx(2), 1..2).err().unwrap();
+            assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+            std::future::pending().await
+        });
+
         assert!(std::pin::pin!(replay).now_or_never().is_none());
     }
 
-    let error = versions
-        .reserve_ordered_write(older, || Ok(()))
-        .unwrap_err();
+    let error = versions.try_write(&semaphore, older, 0..1).err().unwrap();
     assert_eq!(error.code(), tc_error::ErrorKind::Conflict);
+    versions
+        .rollback_durable(&store, &semaphore, &older)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -104,36 +133,35 @@ async fn publication_metadata_preserves_identity_and_rejects_ambiguous_roots() {
 }
 
 #[tokio::test]
-async fn lifecycle_callbacks_run_after_publication_without_state_guards() {
+async fn waiting_snapshot_sees_commit_after_reservation_release() {
+    let (_root, store) = initialized_store("snapshot-after-commit").await;
+    let semaphore = Semaphore::<_, _, BlockRange>::new(collate::Collator::<u64>::default());
     let versions = Versions::new();
     let id = tx(10);
-    versions
-        .pending(id, || async { Ok(Arc::new(1u64)) })
-        .await
-        .unwrap();
-
-    for _ in 0..2 {
+    let delta = {
+        let _permit = versions.try_write(&semaphore, id, 0..1).unwrap();
         versions
-            .commit(id, || {
-                let state = versions.state.try_write().unwrap();
-                assert!(state.committed.contains_key(&id));
-                assert!(!state.pending.contains_key(&id));
-                Ok(())
+            .pending(id, || async {
+                Ok(Arc::new(Delta(store.allocate().await?)))
             })
-            .unwrap();
-    }
+            .await
+            .unwrap()
+    };
 
-    versions
-        .pending(tx(11), || async { Ok(Arc::new(2)) })
-        .await
-        .unwrap();
+    let mut reader = std::pin::pin!(versions.read_snapshot(&semaphore, tx(11), 0..1));
+    assert!(futures::poll!(&mut reader).is_pending());
 
-    versions
-        .rollback(tx(11), || {
-            assert!(versions.state.try_write().unwrap().pending.is_empty());
-            Ok(())
-        })
-        .unwrap();
+    let (commit, snapshot) = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        futures::future::join(versions.commit_durable(&store, &semaphore, id), reader),
+    )
+    .await
+    .unwrap();
+
+    commit.unwrap();
+    let (_permit, visible) = snapshot.unwrap();
+    assert_eq!(visible.len(), 1);
+    assert!(Arc::ptr_eq(&visible[0], &delta));
 }
 
 #[tokio::test]
@@ -152,13 +180,6 @@ async fn poisoned_state_fails_closed() {
         .is_err()
     );
 
-    assert!(
-        std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || owner.commit(tx(10), || Ok(()))
-        ))
-        .is_err()
-    );
-
     assert!(owner.state.is_poisoned());
 }
 
@@ -166,26 +187,29 @@ async fn poisoned_state_fails_closed() {
 async fn interrupted_publication_requires_reopen_and_discards_unaccepted_versions() {
     let root = init_root("interrupted-native-publication");
     let (dir, _) = load_roots(&root);
-    let store = storage::Store::<crate::PersistentFile>::create(dir)
-        .await
-        .unwrap();
+    let store = storage::Store::<File>::create(dir.clone()).await.unwrap();
 
+    dir.sync_all().await.unwrap();
+    assert!(
+        storage::Store::load(dir)
+            .await
+            .err()
+            .unwrap()
+            .requires_recovery()
+    );
     store.initialize().await.unwrap();
     let allocation = store.allocate().await.unwrap();
     let owner = Versions::new();
+    let semaphore =
+        Semaphore::<_, _, std::ops::Range<u64>>::new(collate::Collator::<u64>::default());
     owner
-        .pending(tx(10), || async { Ok(allocation.clone()) })
+        .pending(tx(10), || async { Ok(Arc::new(Delta(allocation.clone()))) })
         .await
         .unwrap();
 
     {
         let held = allocation.dir().write().await;
-        let mut commit = Box::pin(owner.commit_durable(
-            &store,
-            tx(10),
-            |allocation| async { Ok((allocation, 1)) },
-            || Ok(()),
-        ));
+        let mut commit = Box::pin(owner.commit_durable(&store, &semaphore, tx(10)));
 
         assert!(commit.as_mut().now_or_never().is_none());
         drop(commit);
@@ -226,7 +250,6 @@ async fn durable_versions_reopen_and_compact_without_invalidating_readers() {
         let schema = BTreeSchema::try_from(vec![BTreeColumnSchema {
             name: "key".into(),
             dtype: ValueType::Number(NumberType::Number),
-            max_size: None,
         }])
         .unwrap();
 

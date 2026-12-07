@@ -210,9 +210,10 @@ test!(
 
 test!(self_assignment_stages_before_publishing, async {
     let (_, txn) = setup().await;
-    let tensor = Tensor::dense_f64(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-        .await
-        .unwrap();
+    let tensor =
+        crate::tensor::fixture::dense::<_, f64>(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
+            .await
+            .unwrap();
 
     let transposed = tensor.clone().transpose(None).unwrap();
     tensor.write_tensor(&txn, transposed).await.unwrap();
@@ -385,7 +386,7 @@ test!(
 
 test!(expressions_and_streams_retain_and_release_leases, async {
     let (_, txn) = setup().await;
-    let tensor = Tensor::dense_f64(&txn, vec![4], vec![1.0, 2.0, 3.0, 4.0])
+    let tensor = crate::tensor::fixture::dense::<_, f64>(&txn, vec![4], vec![1.0, 2.0, 3.0, 4.0])
         .await
         .unwrap();
 
@@ -878,7 +879,9 @@ test!(
 
 test!(typed_tensor_rejects_invalid_implicit_conversions, async {
     let (_, txn) = setup().await;
-    let tensor = Tensor::dense_u8(&txn, vec![2], vec![1, 2]).await.unwrap();
+    let tensor = crate::tensor::fixture::dense::<_, u8>(&txn, vec![2], vec![1, 2])
+        .await
+        .unwrap();
     tensor.write_value(&txn, &[0], 7_u8.into()).await.unwrap();
 
     for invalid in [256_u16.into(), 0.5_f64.into()] {
@@ -907,7 +910,7 @@ test!(typed_tensor_rejects_invalid_implicit_conversions, async {
 test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
     use tc_value::Value;
 
-    let (_root, txn) = Txn::owned(id(10), 256 * 1024, 0);
+    let (_root, txn) = Txn::owned(id(10), 256 * 1024);
     let dtype = NumberType::Float(FloatType::F64);
     let mut sparse_wire = None;
     for (axis, capacity) in [(None, 2), (Some(0), 2), (Some(1), 5)] {
@@ -916,7 +919,7 @@ test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
             TensorSchema::try_from(Value::from(schema.clone())).unwrap(),
             schema
         );
-        let tensor = Tensor::<Txn>::create(
+        let tensor = crate::tensor::fixture::create::<Txn>(
             txn.subcontext_unique().context().await.unwrap(),
             schema.clone(),
             capacity,
@@ -1039,9 +1042,13 @@ test!(
         let shape = vec![last + 1, 11];
         let schema =
             TensorSchema::new(FloatType::F64.into(), shape.clone().into(), Some(0)).unwrap();
-        let source = Tensor::create(txn.subcontext_unique().context().await.unwrap(), schema, 4)
-            .await
-            .unwrap();
+        let source = crate::tensor::fixture::create(
+            txn.subcontext_unique().context().await.unwrap(),
+            schema,
+            4,
+        )
+        .await
+        .unwrap();
         let (target, dir) = create(&txn, shape.into(), true, 4).await;
         let schema = target.schema().unwrap();
         let restore = txn.at(11);
@@ -1198,56 +1205,6 @@ test!(
     }
 );
 
-test!(failed_compaction_preserves_published_versions, async {
-    for (sparse, whole, corrupt_newer) in [
-        (false, false, false),
-        (true, false, false),
-        (true, true, false),
-        (true, true, true),
-    ] {
-        let (_, txn) = setup().await;
-        let (tensor, _) = create(&txn, vec![4].into(), sparse, 2).await;
-        tensor.write_value(&txn, &[0], 1.0.into()).await.unwrap();
-        tensor.write_value(&txn, &[2], 1.0.into()).await.unwrap();
-        tensor.commit(txn.id()).await.unwrap();
-        tensor.finalize(&txn.id()).await.unwrap();
-        let Tensor::F64(value) = &tensor else {
-            unreachable!()
-        };
-        let old = value.base().unwrap().snapshot(id(12), None).unwrap();
-        let next = txn.at(11);
-        if whole {
-            if !corrupt_newer {
-                super::storage::tests::corrupt_block(value.base().unwrap(), id(12), &[2]).await;
-            }
-            let fill = if corrupt_newer { 2.0 } else { 0.0 };
-            tensor.fill(&next, fill.into()).await.unwrap();
-        } else {
-            tensor.write_value(&next, &[0], 3.0.into()).await.unwrap();
-            tensor.write_value(&next, &[2], 7.0.into()).await.unwrap();
-        }
-        tensor.commit(next.id()).await.unwrap();
-        if !whole || corrupt_newer {
-            super::storage::tests::corrupt_block(value.base().unwrap(), id(12), &[2]).await;
-        }
-        assert!(
-            tensor
-                .finalize(&next.id())
-                .await
-                .unwrap_err()
-                .requires_recovery()
-        );
-        assert_eq!(old.read_logical_block(0).await.unwrap()[0], 1.0);
-        assert!(
-            tensor
-                .read_value(id(12), &[0])
-                .await
-                .unwrap_err()
-                .requires_recovery()
-        );
-    }
-});
-
 test!(
     strict_reopen_requires_correct_payloads_and_metadata,
     async {
@@ -1334,10 +1291,13 @@ test!(all_real_dtypes_evaluate_stream_and_roundtrip, async {
     for dtype in dtypes {
         for sparse in [false, true] {
             let schema = TensorSchema::new(dtype, vec![2, 2].into(), sparse.then_some(1)).unwrap();
-            let tensor =
-                Tensor::<Txn>::create(txn.subcontext_unique().context().await.unwrap(), schema, 2)
-                    .await
-                    .unwrap();
+            let tensor = crate::tensor::fixture::create::<Txn>(
+                txn.subcontext_unique().context().await.unwrap(),
+                schema,
+                2,
+            )
+            .await
+            .unwrap();
 
             tensor.write_value(&txn, &[0, 0], 2u8.into()).await.unwrap();
             tensor.write_value(&txn, &[1, 1], 3u8.into()).await.unwrap();
@@ -1361,11 +1321,11 @@ test!(all_real_dtypes_evaluate_stream_and_roundtrip, async {
         (NumberType::UInt(UIntType::U64), vec![1.0, 2.0, 3.0, 4.0]),
     ] {
         let tensor = if dtype == NumberType::Float(FloatType::F64) {
-            Tensor::dense_f64(&txn, vec![2, 2], expected.clone())
+            crate::tensor::fixture::dense::<_, f64>(&txn, vec![2, 2], expected.clone())
                 .await
                 .unwrap()
         } else {
-            Tensor::dense_u64(&txn, vec![2, 2], vec![1, 2, 3, 4])
+            crate::tensor::fixture::dense::<_, u64>(&txn, vec![2, 2], vec![1, 2, 3, 4])
                 .await
                 .unwrap()
         };
@@ -1388,9 +1348,13 @@ test!(all_real_dtypes_evaluate_stream_and_roundtrip, async {
 test!(complex_fourier_and_codec_use_native_semantics, async {
     use fensor::complex::Complex64;
     let (_, txn) = setup().await;
-    let tensor = Tensor::dense_c64(&txn, vec![2, 2], vec![Complex64::new(1.0, 2.0); 4])
-        .await
-        .unwrap();
+    let tensor = crate::tensor::fixture::dense::<_, fensor::complex::Complex64>(
+        &txn,
+        vec![2, 2],
+        vec![Complex64::new(1.0, 2.0); 4],
+    )
+    .await
+    .unwrap();
 
     let roundtrip = tensor
         .fft2(txn.id())
@@ -1434,10 +1398,13 @@ test!(
                 sparse.then_some(0),
             )
             .unwrap();
-            let tensor =
-                Tensor::<Txn>::create(txn.subcontext_unique().context().await.unwrap(), schema, 1)
-                    .await
-                    .unwrap();
+            let tensor = crate::tensor::fixture::create::<Txn>(
+                txn.subcontext_unique().context().await.unwrap(),
+                schema,
+                1,
+            )
+            .await
+            .unwrap();
             tensor
                 .write_value(&txn, &[0], Complex32::new(1.0, 2.0).into())
                 .await
@@ -1467,7 +1434,7 @@ test!(
 
 test!(oversized_gathers_are_rejected_at_construction, async {
     let (_, txn) = setup().await;
-    let tensor = Tensor::dense_u8(&txn, vec![1; u64::BITS as usize], vec![1])
+    let tensor = crate::tensor::fixture::dense::<_, u8>(&txn, vec![1; u64::BITS as usize], vec![1])
         .await
         .unwrap();
     let gather = (0..u64::BITS).map(|_| AxisRange::Of(vec![0, 0])).collect();
@@ -1643,70 +1610,6 @@ test!(native_sparse_statistics_include_implicit_zeros, async {
 
     assert_eq!(mean, 1.0.into());
 });
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn typed_literal_declarations_preserve_dtype_and_validation() {
-    Box::pin(async {
-        let (_, txn) = setup().await;
-        let (_root, limited) = Txn::owned(id(10), 256 * 1024, 8);
-        let exact = Tensor::dense_u64(&limited, vec![1], vec![1]).await.unwrap();
-        assert_eq!(
-            exact.read_value(limited.id(), &[0]).await.unwrap(),
-            Number::from(1u64)
-        );
-
-        let error = Tensor::dense_u64(&limited, vec![2], vec![1, 2])
-            .await
-            .unwrap_err();
-
-        assert_eq!(
-            error.message(),
-            "Tensor buffer exceeds the delegated allocation limit"
-        );
-
-        macro_rules! check {
-            ($method:ident, $ty:ty, $one:expr) => {{
-                let one: $ty = $one;
-                let tensor = Tensor::$method(&txn, vec![1], vec![one]).await.unwrap();
-                assert_eq!(
-                    tensor.number_type(),
-                    <$ty as number_general::DType>::dtype()
-                );
-                assert_eq!(
-                    tensor.read_value(txn.id(), &[0]).await.unwrap(),
-                    Number::from(one)
-                );
-                assert!(Tensor::$method(&txn, vec![2], vec![one]).await.is_err());
-            }};
-        }
-
-        check!(dense_u8, u8, 1);
-        check!(dense_u16, u16, 1);
-        check!(dense_u32, u32, 1);
-        check!(dense_u64, u64, 1);
-        check!(dense_i8, i8, 1);
-        check!(dense_i16, i16, 1);
-        check!(dense_i32, i32, 1);
-        check!(dense_i64, i64, 1);
-        check!(dense_f32, f32, 1.);
-        check!(dense_f64, f64, 1.);
-        #[cfg(feature = "complex")]
-        {
-            check!(
-                dense_c32,
-                fensor::complex::Complex32,
-                fensor::complex::Complex32::new(1., 2.)
-            );
-
-            check!(
-                dense_c64,
-                fensor::complex::Complex64,
-                fensor::complex::Complex64::new(1., 2.)
-            );
-        }
-    })
-    .await;
-}
 
 test!(streamed_schema_rejects_invalid_fields, async {
     use tc_value::Value;
@@ -1896,9 +1799,10 @@ test!(dense_and_sparse_stream_errors_drop_source_leases, async {
 
 test!(tensor_facade_read_write_value_roundtrip, async {
     let (_root, txn) = setup().await;
-    let tensor = Tensor::dense_f32(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-        .await
-        .expect("tensor");
+    let tensor =
+        crate::tensor::fixture::dense::<_, f32>(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
+            .await
+            .expect("tensor");
 
     let value = tensor
         .read_value(txn.id(), &[1, 0])
@@ -1918,9 +1822,10 @@ test!(tensor_facade_read_write_value_roundtrip, async {
 
 test!(tensor_facade_cast_roundtrip, async {
     let (_root, txn) = setup().await;
-    let tensor = Tensor::dense_f32(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-        .await
-        .expect("tensor");
+    let tensor =
+        crate::tensor::fixture::dense::<_, f32>(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
+            .await
+            .expect("tensor");
 
     let as_f64 = tensor
         .clone()
@@ -1942,9 +1847,10 @@ test!(tensor_facade_cast_roundtrip, async {
 
 test!(tensor_facade_reduce_and_reduce_axes, async {
     let (_root, txn) = setup().await;
-    let tensor = Tensor::dense_f32(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
-        .await
-        .expect("tensor");
+    let tensor =
+        crate::tensor::fixture::dense::<_, f32>(&txn, vec![2, 2], vec![1.0, 2.0, 3.0, 4.0])
+            .await
+            .expect("tensor");
 
     let TensorReduceResult::Scalar(sum) = tensor.sum(txn.id(), None, false).await.unwrap() else {
         panic!("scalar sum");
@@ -1968,7 +1874,7 @@ test!(tensor_facade_reduce_and_reduce_axes, async {
 
 test!(tensor_facade_broadcast_roundtrip, async {
     let (_root, txn) = setup().await;
-    let tensor = Tensor::dense_f32(&txn, vec![2, 1], vec![1.0, 2.0])
+    let tensor = crate::tensor::fixture::dense::<_, f32>(&txn, vec![2, 1], vec![1.0, 2.0])
         .await
         .expect("tensor");
 
@@ -1983,13 +1889,21 @@ test!(tensor_facade_broadcast_roundtrip, async {
 
 test!(tensor_facade_matmul_roundtrip, async {
     let (_root, txn) = setup().await;
-    let left = Tensor::dense_f32(&txn, vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0])
-        .await
-        .expect("left");
+    let left = crate::tensor::fixture::dense::<_, f32>(
+        &txn,
+        vec![2, 3],
+        vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+    )
+    .await
+    .expect("left");
 
-    let right = Tensor::dense_f32(&txn, vec![3, 2], vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0])
-        .await
-        .expect("right");
+    let right = crate::tensor::fixture::dense::<_, f32>(
+        &txn,
+        vec![3, 2],
+        vec![7.0, 8.0, 9.0, 10.0, 11.0, 12.0],
+    )
+    .await
+    .expect("right");
 
     let product = left.matmul(txn.id(), &right).await.expect("matmul");
     assert_eq!(product.shape(), &[2, 2]);
@@ -2001,7 +1915,7 @@ test!(tensor_facade_matmul_roundtrip, async {
 
 test!(tensor_facade_slice_roundtrip, async {
     let (_root, txn) = setup().await;
-    let tensor = Tensor::dense_u64(&txn, vec![2, 3], vec![1, 2, 3, 4, 5, 6])
+    let tensor = crate::tensor::fixture::dense::<_, u64>(&txn, vec![2, 3], vec![1, 2, 3, 4, 5, 6])
         .await
         .expect("tensor");
 
@@ -2025,7 +1939,7 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
         let held = context.write().await;
         for shape in [vec![], vec![0], vec![1; MAX_TENSOR_METADATA_RANK + 1]] {
             assert!(
-                Tensor::dense_f64(&txn, shape, vec![1.])
+                crate::tensor::fixture::dense::<_, f64>(&txn, shape, vec![1.])
                     .now_or_never()
                     .expect("invalid metadata rejects before storage admission")
                     .is_err()
@@ -2034,9 +1948,13 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
 
         drop(held);
         assert!(context.read().await.is_empty());
-        let at_limit = Tensor::dense_f64(&txn, vec![1; MAX_TENSOR_METADATA_RANK], vec![2.])
-            .await
-            .unwrap();
+        let at_limit = crate::tensor::fixture::dense::<_, f64>(
+            &txn,
+            vec![1; MAX_TENSOR_METADATA_RANK],
+            vec![2.],
+        )
+        .await
+        .unwrap();
 
         assert_eq!(
             at_limit.schema().unwrap().shape().len(),

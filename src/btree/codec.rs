@@ -1,6 +1,6 @@
 use destream::{de, en};
-use number_general::Number;
 use safecast::{CastFrom, TryCastFrom};
+use tc_error::{TCError, TCResult};
 use tc_value::{Value, ValueType};
 
 use super::file::BTreeBase;
@@ -8,59 +8,42 @@ use super::{BTree, BTreeColumnSchema, BTreeSchema};
 
 impl From<BTreeColumnSchema> for Value {
     fn from(column: BTreeColumnSchema) -> Self {
-        let mut fields = vec![Value::from(column.name), Value::cast_from(column.dtype)];
-
-        if let Some(size) = column.max_size {
-            fields.push(Value::Number(size));
-        }
-
-        Value::Tuple(fields)
+        Value::Tuple(vec![
+            Value::from(column.name),
+            Value::cast_from(column.dtype),
+        ])
     }
 }
 
-impl TryCastFrom<Value> for BTreeColumnSchema {
-    fn can_cast_from(value: &Value) -> bool {
-        matches!(value, Value::Tuple(fields) if Self::can_cast_from(fields))
-    }
+impl BTreeColumnSchema {
+    fn from_fields(name: Value, dtype: Value) -> TCResult<Self> {
+        let Value::String(name) = name else {
+            return Err(TCError::bad_request("expected a BTree column name"));
+        };
 
-    fn opt_cast_from(value: Value) -> Option<Self> {
-        match value {
-            Value::Tuple(fields) => Self::opt_cast_from(fields),
-            _ => None,
-        }
+        let dtype = ValueType::try_cast_from(dtype, |_| {
+            TCError::bad_request("expected a BTree column dtype")
+        })?;
+
+        Ok(Self { name, dtype })
     }
 }
 
-impl TryCastFrom<Vec<Value>> for BTreeColumnSchema {
-    fn can_cast_from(fields: &Vec<Value>) -> bool {
-        (2..=3).contains(&fields.len())
-            && matches!(&fields[0], Value::String(_))
-            && ValueType::can_cast_from(&fields[1])
-            && fields.get(2).is_none_or(Number::can_cast_from)
-    }
+impl TryFrom<Value> for BTreeColumnSchema {
+    type Error = TCError;
 
-    fn opt_cast_from(fields: Vec<Value>) -> Option<Self> {
-        if !(2..=3).contains(&fields.len()) {
-            return None;
-        }
-
-        let mut fields = fields.into_iter();
-        let Value::String(name) = fields.next()? else {
-            return None;
+    fn try_from(value: Value) -> TCResult<Self> {
+        let Value::Tuple(fields) = value else {
+            return Err(TCError::bad_request(
+                "expected BTree schema column [name, dtype]",
+            ));
         };
 
-        let dtype = ValueType::opt_cast_from(fields.next()?)?;
-        let max_size = match fields.next() {
-            Some(Value::Number(size)) => Some(size),
-            None => None,
-            _ => return None,
-        };
+        let [name, dtype] = fields
+            .try_into()
+            .map_err(|_| TCError::bad_request("expected BTree schema column [name, dtype]"))?;
 
-        Some(Self {
-            name,
-            dtype,
-            max_size,
-        })
+        Self::from_fields(name, dtype)
     }
 }
 
@@ -76,9 +59,8 @@ impl de::FromStream for BTreeColumnSchema {
     async fn from_stream<D: de::Decoder>(_: (), decoder: &mut D) -> Result<Self, D::Error> {
         // Tagged Value tuples belong to the Value codec, including its bounds.
         if decoder.peek_kind().await? == de::Kind::Map {
-            return Self::try_cast_from(Value::from_stream((), decoder).await?, |_| {
-                de::Error::custom("invalid BTree schema column [name, dtype, optional max_size]")
-            });
+            return Self::try_from(Value::from_stream((), decoder).await?)
+                .map_err(de::Error::custom);
         }
 
         struct Visitor;
@@ -87,28 +69,20 @@ impl de::FromStream for BTreeColumnSchema {
             type Value = BTreeColumnSchema;
 
             fn expecting() -> &'static str {
-                "BTree schema column [name, dtype, optional max_size]"
+                "BTree schema column [name, dtype]"
             }
 
             async fn visit_seq<A: de::SeqAccess>(
                 self,
                 mut seq: A,
             ) -> Result<Self::Value, A::Error> {
-                let mut fields = Vec::with_capacity(3);
-                fields.push(seq.expect_next::<Value>(()).await?);
-                fields.push(seq.expect_next::<Value>(()).await?);
-                if let Some(size) = seq.next_element::<Value>(()).await? {
-                    fields.push(size);
-                    if seq.next_element::<de::IgnoredAny>(()).await?.is_some() {
-                        return Err(de::Error::custom("unexpected BTree schema column field"));
-                    }
+                let name = seq.expect_next::<Value>(()).await?;
+                let dtype = seq.expect_next::<Value>(()).await?;
+                if seq.next_element::<de::IgnoredAny>(()).await?.is_some() {
+                    return Err(de::Error::custom("unexpected BTree schema column field"));
                 }
 
-                BTreeColumnSchema::try_cast_from(fields, |_| {
-                    de::Error::custom(
-                        "invalid BTree schema column [name, dtype, optional max_size]",
-                    )
-                })
+                BTreeColumnSchema::from_fields(name, dtype).map_err(de::Error::custom)
             }
         }
 

@@ -18,7 +18,6 @@ async fn string_tree(persistent: freqfs::DirLock<PersistentFile>) -> BTree<TestT
     let schema = super::BTreeSchema::try_from(vec![super::BTreeColumnSchema {
         name: "key".into(),
         dtype: tc_value::ValueType::String,
-        max_size: None,
     }])
     .unwrap();
 
@@ -435,72 +434,6 @@ async fn rollback_unblocks_later_read_and_discards_pending() {
             .expect("later txn read should complete after rollback");
 
         assert!(!visible.unwrap(), "rolled-back key must not be visible");
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn duplicate_commit_is_idempotent() {
-    Box::pin(async {
-        let root = init_root("duplicate-commit");
-        let (persistent, txn) = load_roots(&root);
-        let btree = BTree::<TestTxn>::new(persistent).await.unwrap();
-
-        btree
-            .insert_row(&txn.with_id(tx(10)), vec![Value::from(42_u64)])
-            .await
-            .expect("insert key");
-
-        btree.commit(tx(10)).await.expect("first commit");
-        btree
-            .commit(tx(10))
-            .await
-            .expect("second commit should be no-op");
-
-        btree.finalize(&tx(10)).await.expect("finalize 10");
-
-        let visible = timeout(
-            Duration::from_secs(1),
-            btree.contains_row(tx(11), &[Value::from(42_u64)]),
-        )
-        .await
-        .expect("later txn read should complete after duplicate commit path");
-
-        assert!(visible.unwrap());
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn stale_finalize_is_noop() {
-    Box::pin(async {
-        let root = init_root("stale-finalize");
-        let (persistent, txn) = load_roots(&root);
-        let btree = string_tree(persistent).await;
-
-        btree
-            .insert_row(&txn.with_id(tx(10)), vec![Value::from("x")])
-            .await
-            .expect("insert key");
-
-        btree.commit(tx(10)).await.expect("commit 10");
-        btree.finalize(&tx(10)).await.expect("finalize 10");
-
-        // Stale finalize must not regress the frontier or alter visibility.
-        btree
-            .finalize(&tx(9))
-            .await
-            .expect("stale finalize should be no-op");
-
-        assert_eq!(btree.finalized().unwrap(), Some(tx(10)));
-        let visible = timeout(
-            Duration::from_secs(1),
-            btree.contains_row(tx(11), &[Value::from("x")]),
-        )
-        .await
-        .expect("post-stale-finalize read should complete");
-
-        assert!(visible.unwrap());
     })
     .await;
 }
@@ -977,12 +910,10 @@ async fn multi_column_partial_overlap_blocking_behavior() {
                 super::BTreeColumnSchema {
                     name: "a".into(),
                     dtype: tc_value::ValueType::String,
-                    max_size: None,
                 },
                 super::BTreeColumnSchema {
                     name: "b".into(),
                     dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-                    max_size: None,
                 },
             ])
             .unwrap(),
@@ -1138,55 +1069,6 @@ async fn same_txn_read_your_own_delete_is_non_blocking() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn repeated_rollback_and_finalize_are_idempotent() {
-    Box::pin(async {
-        let root = init_root("repeated-lifecycle-idempotency");
-        let (persistent, txn) = load_roots(&root);
-        let btree = string_tree(persistent).await;
-
-        btree
-            .insert_row(&txn.with_id(tx(92)), vec![Value::from("rollback")])
-            .await
-            .expect("insert key for rollback");
-
-        btree.rollback(&tx(92)).await.expect("first rollback");
-        btree
-            .rollback(&tx(92))
-            .await
-            .expect("second rollback should be no-op");
-
-        btree
-            .insert_row(&txn.with_id(tx(93)), vec![Value::from("finalize")])
-            .await
-            .expect("insert key for finalize");
-
-        btree.commit(tx(93)).await.expect("commit 93");
-
-        btree.finalize(&tx(93)).await.expect("first finalize");
-        btree
-            .finalize(&tx(93))
-            .await
-            .expect("second finalize should be no-op");
-
-        assert_eq!(btree.finalized().unwrap(), Some(tx(93)));
-        assert!(
-            btree
-                .contains_row(tx(94), &[Value::from("finalize")])
-                .await
-                .unwrap()
-        );
-
-        assert!(
-            !btree
-                .contains_row(tx(94), &[Value::from("rollback")])
-                .await
-                .unwrap()
-        );
-    })
-    .await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn empty_tree_semantics_across_lifecycle() {
     Box::pin(async {
         let root = init_root("empty-tree-lifecycle");
@@ -1233,7 +1115,6 @@ async fn decoding_reports_root_admission_failure() {
     let schema = vec![super::BTreeColumnSchema {
         name: "id".to_owned(),
         dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-        max_size: None,
     }];
 
     let encoded =
@@ -1247,7 +1128,7 @@ async fn decoding_reports_root_admission_failure() {
 
 #[tokio::test]
 async fn schema_creation_and_storage_failures_are_errors() {
-    use safecast::{CastFrom, TryCastFrom};
+    use safecast::CastFrom;
     use tc_value::class::NativeClass;
 
     use super::{BTreeColumnSchema, BTreeSchema, StorageConfig};
@@ -1255,16 +1136,12 @@ async fn schema_creation_and_storage_failures_are_errors() {
     let name = String::from("column");
     let pointer = name.as_ptr();
     let dtype = Value::cast_from(tc_value::ValueType::String);
-    let column = BTreeColumnSchema::opt_cast_from(vec![
-        Value::String(name),
-        dtype.clone(),
-        Value::from(8_u64),
-    ])
-    .unwrap();
+    let column =
+        BTreeColumnSchema::try_from(Value::Tuple(vec![Value::String(name), dtype.clone()]))
+            .unwrap();
 
     assert_eq!(column.name.as_ptr(), pointer);
     assert_eq!(column.dtype, tc_value::ValueType::String);
-    assert_eq!(column.max_size, Some(8_u64.into()));
 
     for (value, accepted) in [
         (Value::None, false),
@@ -1280,15 +1157,6 @@ async fn schema_creation_and_storage_failures_are_errors() {
                 dtype.clone(),
                 Value::from(8_u64),
             ]),
-            true,
-        ),
-        (
-            Value::Tuple(vec![
-                Value::from("column"),
-                dtype.clone(),
-                Value::from(8_u64),
-                Value::None,
-            ]),
             false,
         ),
         (Value::Tuple(vec![Value::from(7_u64), dtype.clone()]), false),
@@ -1301,8 +1169,7 @@ async fn schema_creation_and_storage_failures_are_errors() {
             false,
         ),
     ] {
-        assert_eq!(BTreeColumnSchema::can_cast_from(&value), accepted);
-        let cast = BTreeColumnSchema::opt_cast_from(value.clone());
+        let cast = BTreeColumnSchema::try_from(value.clone()).ok();
         assert_eq!(cast.is_some(), accepted);
         let decoded =
             tbon::de::try_decode::<_, _, BTreeColumnSchema>((), tbon::en::encode(&value).unwrap())
@@ -1314,12 +1181,6 @@ async fn schema_creation_and_storage_failures_are_errors() {
         }
 
         if let Value::Tuple(fields) = value {
-            assert_eq!(BTreeColumnSchema::can_cast_from(&fields), accepted);
-            assert_eq!(
-                BTreeColumnSchema::opt_cast_from(fields.clone()).is_some(),
-                accepted
-            );
-
             let tagged = std::collections::BTreeMap::from([(
                 tc_value::ValueType::Tuple.path().to_string(),
                 fields,

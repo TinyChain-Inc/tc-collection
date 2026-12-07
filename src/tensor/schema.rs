@@ -88,7 +88,7 @@ impl TensorSchema {
         &self.native
     }
 
-    pub fn layout(&self) -> Layout {
+    pub(super) fn layout(&self) -> Layout {
         match self.sparse_axis {
             // The last axis is the native scalar-sparse default.
             Some(axis) => Layout::Sparse {

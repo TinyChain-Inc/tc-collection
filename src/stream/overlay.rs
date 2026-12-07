@@ -77,7 +77,7 @@ where
         let queue = MergeQueue::new(self.sources.len());
         stream::try_unfold((self, queue), |(mut state, mut queue)| async move {
             loop {
-                // Input order establishes deterministic first-error precedence.
+                // Unique source indices establish deterministic first-error precedence.
                 // Refill only on demand, after delivering the preceding key.
                 state.refill.sort_unstable_by(|left, right| right.cmp(left));
                 while let Some(source) = state.refill.pop() {

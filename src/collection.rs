@@ -6,6 +6,7 @@ use tc_value::Value;
 use tc_value::class::NativeClass;
 
 use crate::btree::{BTree, BTreeColumnSchema, BTreeSchema};
+use crate::route::CollectionState;
 use crate::table::{PersistentTable, Table};
 use crate::tensor::Tensor;
 
@@ -55,11 +56,7 @@ impl TryFrom<(pathlink::PathBuf, Value)> for CollectionSchema {
 
                 let columns: Vec<_> = columns
                     .into_iter()
-                    .map(|column| {
-                        BTreeColumnSchema::try_cast_from(column, |_| {
-                            tc_error::TCError::bad_request("invalid BTree schema column")
-                        })
-                    })
+                    .map(BTreeColumnSchema::try_from)
                     .collect::<Result<_, _>>()?;
 
                 BTreeSchema::try_from(columns).map(Self::BTree)
@@ -74,21 +71,27 @@ impl TryFrom<(pathlink::PathBuf, Value)> for CollectionSchema {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub enum Collection<Txn: crate::StorageContext> {
     BTree(Box<BTree<Txn>>),
     Table(Box<Table<Txn>>),
     Tensor(Tensor<Txn>),
 }
 
-impl<Txn: crate::StorageContext> Clone for Collection<Txn> {
-    fn clone(&self) -> Self {
-        match self {
-            Self::BTree(btree) => Self::BTree(Box::new((**btree).clone())),
-            Self::Table(table) => Self::Table(Box::new((**table).clone())),
-            Self::Tensor(tensor) => Self::Tensor(tensor.clone()),
+macro_rules! dispatch {
+    ($collection:expr, $owner:ident => $body:expr) => {
+        match $collection {
+            Self::BTree(owner) => {
+                let $owner = owner.as_ref();
+                $body
+            }
+            Self::Table(owner) => {
+                let $owner = owner.as_ref();
+                $body
+            }
+            Self::Tensor($owner) => $body,
         }
-    }
+    };
 }
 
 impl<Txn: crate::StorageContext> From<Tensor<Txn>> for Collection<Txn> {
@@ -143,11 +146,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
             CollectionSchema::Table(schema) => {
                 Ok(PersistentTable::try_new(dir, schema).await?.into())
             }
-            CollectionSchema::Tensor(schema) => {
-                Tensor::create(dir, schema, fensor::MAX_BLOCK_CAPACITY)
-                    .await
-                    .map(Self::Tensor)
-            }
+            CollectionSchema::Tensor(schema) => Tensor::create(dir, schema).await.map(Self::Tensor),
         }
     }
 
@@ -173,7 +172,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
     /// Hash the class, logical schema, and contents without encoding.
     pub async fn hash(&self, txn_id: TxnId) -> tc_error::TCResult<Sha256Hash> {
         if let Self::Tensor(tensor) = self
-            && matches!(tensor.layout(), crate::tensor::Layout::Sparse { .. })
+            && matches!(tensor.layout(), fensor::Layout::Sparse { .. })
         {
             let descriptor = (
                 crate::TensorType.path(),
@@ -196,9 +195,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
                 hash_try_stream::<Sha256, _, _, _>(rows).await?
             }
             Self::Table(table) => {
-                let rows = Box::pin(table.rows(txn_id))
-                    .await?
-                    .map_ok(|row| TypedRow(row.into_vec()));
+                let rows = Box::pin(table.rows(txn_id)).await?.map_ok(TypedRow);
 
                 hash_try_stream::<Sha256, _, _, _>(rows).await?
             }
@@ -219,44 +216,22 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         Replay: FnOnce() -> Replayed + Send,
         Replayed: std::future::Future<Output = tc_error::TCResult<()>> + Send,
     {
-        match self {
-            Self::BTree(owner) => owner.recover(id, replay).await,
-            Self::Table(owner) => owner.recover(id, replay).await,
-            Self::Tensor(owner) => owner.recover(id, replay).await,
-        }
+        dispatch!(self, owner => owner.recover(id, replay).await)
     }
 
     /// Whether this value is a full persistent collection owner.
     pub fn is_persistent(&self) -> bool {
-        match self {
-            Self::BTree(view) => view.is_persistent(),
-            Self::Table(table) => table.is_persistent(),
-            Self::Tensor(tensor) => tensor.is_persistent(),
-        }
-    }
-
-    pub fn as_btree(&self) -> Option<&BTree<Txn>> {
-        match self {
-            Self::BTree(btree) => btree.is_persistent().then_some(btree),
-            _ => None,
-        }
-    }
-
-    pub fn as_table(&self) -> Option<&Table<Txn>> {
-        match self {
-            Self::Table(table) => Some(table),
-            _ => None,
-        }
+        dispatch!(self, owner => owner.is_persistent())
     }
 }
 
-struct TypedRow(Vec<Value>);
+struct TypedRow<R>(R);
 
-impl<D: Digest> Hash<D> for TypedRow {
+impl<D: Digest, R: AsRef<[Value]>> Hash<D> for TypedRow<R> {
     fn hash(self) -> Output<D> {
         let mut digest = SequenceHash::<D>::default();
-        for value in self.0 {
-            digest.update_hash(&Hash::<D>::hash(Typed(&value)));
+        for value in self.0.as_ref() {
+            digest.update_hash(&Hash::<D>::hash(Typed(value)));
         }
 
         digest.finish()
@@ -301,11 +276,7 @@ impl<Txn: crate::StorageContext> crate::CopyFrom<&Collection<Txn>> for Collectio
 
 impl<Txn: crate::StorageContext> Transact for Collection<Txn> {
     async fn commit(&self, txn_id: TxnId) -> tc_error::TCResult<()> {
-        match self {
-            Self::BTree(btree) => Transact::commit(btree.as_ref(), txn_id).await,
-            Self::Table(table) => Transact::commit(table.as_ref(), txn_id).await,
-            Self::Tensor(tensor) => Transact::commit(tensor, txn_id).await,
-        }
+        dispatch!(self, owner => Transact::commit(owner, txn_id).await)
     }
 
     fn rollback(
@@ -313,13 +284,7 @@ impl<Txn: crate::StorageContext> Transact for Collection<Txn> {
         txn_id: &TxnId,
     ) -> impl std::future::Future<Output = tc_error::TCResult<()>> + Send {
         let txn_id = *txn_id;
-        async move {
-            match self {
-                Self::BTree(btree) => Transact::rollback(btree.as_ref(), &txn_id).await,
-                Self::Table(table) => Transact::rollback(table.as_ref(), &txn_id).await,
-                Self::Tensor(tensor) => Transact::rollback(tensor, &txn_id).await,
-            }
-        }
+        async move { dispatch!(self, owner => Transact::rollback(owner, &txn_id).await) }
     }
 
     fn finalize(
@@ -327,12 +292,19 @@ impl<Txn: crate::StorageContext> Transact for Collection<Txn> {
         txn_id: &TxnId,
     ) -> impl std::future::Future<Output = tc_error::TCResult<()>> + Send {
         let txn_id = *txn_id;
-        async move {
-            match self {
-                Self::BTree(btree) => Transact::finalize(btree.as_ref(), &txn_id).await,
-                Self::Table(table) => Transact::finalize(table.as_ref(), &txn_id).await,
-                Self::Tensor(tensor) => Transact::finalize(tensor, &txn_id).await,
-            }
-        }
+        async move { dispatch!(self, owner => Transact::finalize(owner, &txn_id).await) }
+    }
+}
+
+impl<S, Txn> tc_ir::Route<S> for Collection<Txn>
+where
+    S: CollectionState<Txn = Txn>,
+    Txn: crate::StorageContext,
+{
+    fn route<'a>(
+        &'a self,
+        path: &[pathlink::PathSegment],
+    ) -> Option<Box<dyn tc_ir::Handler<'a, S> + 'a>> {
+        dispatch!(self, owner => tc_ir::Route::route(owner, path))
     }
 }

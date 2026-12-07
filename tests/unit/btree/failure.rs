@@ -1,7 +1,6 @@
 use std::io;
 use std::sync::Arc;
 
-use tc_error::TCResult;
 use tc_ir::{Transact, Transaction, TxnId};
 
 use super::{BTreeBase as BTree, BTreeSchema, contains_key};
@@ -15,15 +14,10 @@ impl<Txn: StorageContext> BTree<Txn> {
         let schema = BTreeSchema::try_from(vec![BTreeColumnSchema {
             name: "key".into(),
             dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-            max_size: None,
         }])
         .unwrap();
 
         Self::try_with_schema(persistent_dir, schema).await
-    }
-
-    pub(in crate::btree) fn finalized(&self) -> TCResult<Option<TxnId>> {
-        Ok(self.versions.finalized_for_test())
     }
 }
 
@@ -35,7 +29,6 @@ async fn immutable_access_does_not_wait_for_transaction_state() {
         BTreeSchema::try_from(vec![BTreeColumnSchema {
             name: "id".into(),
             dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-            max_size: None,
         }])
         .unwrap(),
     )
@@ -139,7 +132,6 @@ async fn restoration_and_reinsertion_preserve_numeric_representation() {
     let columns = vec![BTreeColumnSchema {
         name: "key".into(),
         dtype: ValueType::Number(NumberType::Number),
-        max_size: None,
     }];
 
     let schema = BTreeSchema::try_from(columns).unwrap();
@@ -226,7 +218,6 @@ async fn equal_norm_keys_preserve_identity_and_hash_through_finalization() {
     let schema = vec![BTreeColumnSchema {
         name: "key".into(),
         dtype: ValueType::Number(NumberType::Number),
-        max_size: None,
     }];
 
     let tree = BTree::<Txn>::try_with_schema(
@@ -561,7 +552,6 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
         let schema = BTreeSchema::try_from(vec![BTreeColumnSchema {
             name: "key".into(),
             dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-            max_size: None,
         }])
         .unwrap();
 
@@ -672,7 +662,11 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
         .try_write(id(9), txn_lock::set::Range::All)
         .unwrap();
 
-    let mut waiting = Box::pin(owner.read_snapshot(id(10), txn_lock::set::Range::All));
+    let mut waiting = Box::pin(owner.versions.read_snapshot(
+        &owner.semaphore,
+        id(10),
+        txn_lock::set::Range::All,
+    ));
     assert!(futures::poll!(&mut waiting).is_pending());
     assert!(
         owner.versions.state_unlocked_for_test(),
@@ -698,7 +692,8 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
 
     for stale in [id(9), id(10)] {
         let error = owner
-            .read_snapshot(stale, txn_lock::set::Range::All)
+            .versions
+            .read_snapshot(&owner.semaphore, stale, txn_lock::set::Range::All)
             .await
             .err()
             .unwrap();
@@ -706,7 +701,8 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
         assert_eq!(error.message(), txn_lock::Error::Outdated.to_string());
         assert_eq!(
             owner
-                .try_read_snapshot(stale, txn_lock::set::Range::All)
+                .versions
+                .try_read_snapshot(&owner.semaphore, stale, txn_lock::set::Range::All)
                 .err()
                 .unwrap()
                 .message(),
@@ -735,7 +731,8 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
 
     // A retained read state cannot authorize a fresh capture after cutoff advances.
     let permit = owner
-        .read_snapshot(id(11), txn_lock::set::Range::All)
+        .versions
+        .read_snapshot(&owner.semaphore, id(11), txn_lock::set::Range::All)
         .await
         .unwrap();
 
@@ -753,7 +750,8 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
     drop(permit);
     drop(
         owner
-            .read_snapshot(id(12), txn_lock::set::Range::All)
+            .versions
+            .read_snapshot(&owner.semaphore, id(12), txn_lock::set::Range::All)
             .await
             .unwrap(),
     );
@@ -809,7 +807,8 @@ async fn write_admission_rejects_decisions_without_reservations() {
 
         drop(
             owner
-                .read_snapshot(id(11), txn_lock::set::Range::All)
+                .versions
+                .read_snapshot(&owner.semaphore, id(11), txn_lock::set::Range::All)
                 .now_or_never()
                 .expect("rejected write must not block later reads")
                 .unwrap(),
@@ -834,7 +833,8 @@ async fn guarded_stream_termination_releases_source_and_permit() {
 
         let id = TxnId::from_parts("1".parse().unwrap(), 0);
         let permit = owner
-            .read_snapshot(id, txn_lock::set::Range::All)
+            .versions
+            .read_snapshot(&owner.semaphore, id, txn_lock::set::Range::All)
             .await
             .unwrap();
 
@@ -914,7 +914,8 @@ async fn synchronous_read_admission_preserves_conflicts_and_release() {
 
     assert_eq!(
         owner
-            .try_read_snapshot(id(10), txn_lock::set::Range::All)
+            .versions
+            .try_read_snapshot(&owner.semaphore, id(10), txn_lock::set::Range::All)
             .err()
             .unwrap()
             .message(),
@@ -924,7 +925,8 @@ async fn synchronous_read_admission_preserves_conflicts_and_release() {
     assert!(owner.versions.state_unlocked_for_test());
     drop(writer);
     let read = owner
-        .try_read_snapshot(id(10), txn_lock::set::Range::All)
+        .versions
+        .try_read_snapshot(&owner.semaphore, id(10), txn_lock::set::Range::All)
         .unwrap();
 
     assert!(
@@ -942,27 +944,31 @@ async fn synchronous_read_admission_preserves_conflicts_and_release() {
 
     assert!(
         owner
-            .try_read_snapshot(id(11), txn_lock::set::Range::All)
+            .versions
+            .try_read_snapshot(&owner.semaphore, id(11), txn_lock::set::Range::All)
             .is_err()
     );
 
     owner.rollback(&id(10)).await.unwrap();
     drop(
         owner
-            .try_read_snapshot(id(11), txn_lock::set::Range::All)
+            .versions
+            .try_read_snapshot(&owner.semaphore, id(11), txn_lock::set::Range::All)
             .unwrap(),
     );
 
     owner.finalize(&id(11)).await.unwrap();
     assert!(
         owner
-            .try_read_snapshot(id(11), txn_lock::set::Range::All)
+            .versions
+            .try_read_snapshot(&owner.semaphore, id(11), txn_lock::set::Range::All)
             .is_err()
     );
 
     drop(
         owner
-            .try_read_snapshot(id(12), txn_lock::set::Range::All)
+            .versions
+            .try_read_snapshot(&owner.semaphore, id(12), txn_lock::set::Range::All)
             .unwrap(),
     );
 }

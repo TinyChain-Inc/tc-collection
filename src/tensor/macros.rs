@@ -4,9 +4,9 @@
 // generated helpers retain their ordinary macro parameters without a proc macro.
 macro_rules! tensor_dtypes {
     ($d:tt;
-     integers [$($iv:ident: $it:ty => $ip:pat, $il:ident;)*]
-     floats [$($fv:ident: $ft:ty => $fp:pat, $fl:ident;)*]
-     complex [$($(#[$ca:meta])* $cv:ident: $ct:ty => $cp:pat, $cl:ident;)*]
+     integers [$($iv:ident: $it:ty => $ip:pat,)*]
+     floats [$($fv:ident: $ft:ty => $fp:pat,)*]
+     complex [$($(#[$ca:meta])* $cv:ident: $ct:ty => $cp:pat,)*]
     ) => {
         /// A transactional Tensor or read-only Tensor value, selected by numerical dtype.
         #[derive(Clone)]
@@ -89,19 +89,6 @@ macro_rules! tensor_dtypes {
                     )?),
                     $d id,
                 ))
-            };
-        }
-
-        macro_rules! dense_literals {
-            () => {
-                $(dense_literals!(@method $il, $it);)*
-                $(dense_literals!(@method $fl, $ft);)*
-                $($(#[$ca])* dense_literals!(@method $cl, $ct);)*
-            };
-            (@method $d method:ident, $d ty:ty) => {
-                pub async fn $d method(txn: &Txn, shape: Vec<u64>, values: Vec<$d ty>) -> TCResult<Self> {
-                    Ok(TensorAccess::from_base(TensorBase::dense(txn, shape, values).await?).into())
-                }
             };
         }
 

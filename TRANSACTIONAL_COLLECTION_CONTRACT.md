@@ -39,7 +39,8 @@ returns its constructor errors rather than testing castability on a cloned value
 Incremental codecs retain bounded field decoding and delegate semantic validation
 to the same schema constructors.
 
-Native BTree construction requires an explicit schema.
+Native BTree construction requires an explicit schema. Each column contains its
+name and dtype.
 
 Value-backed schemas represent dtype references as canonical hostless Links.
 Their conversion delegates to `tc-value`'s type-reference conversion; collection
@@ -112,7 +113,7 @@ deleting an existing insert row before validation and replacement.
 
 ## Lifecycle
 
-Logical BTree and Table values own lifecycle eligibility and concrete delegation;
+Each logical collection owns lifecycle eligibility and concrete delegation;
 Collection only dispatches to the selected value. Persistent owners delegate to
 the shared lifecycle, and read-only views reject lifecycle calls. Decoded Table
 literals initialize the ordinary base directly while unpublished, without pending
@@ -295,7 +296,8 @@ Request-local workspace storage remains subject to transaction cleanup.
 Each native owner contains an immutable
 initial `base`, a `versions` directory, a `commits` directory, and one atomically
 replaced `collection` descriptor. Construction synchronizes the base before
-publishing a valid descriptor. Pending deltas are staged directly in uniquely
+publishing the initial descriptor. Strict opening rejects a root whose descriptor
+is missing. Pending deltas are staged directly in uniquely
 named version directories beneath this delegated owner. Commit synchronizes that
 directory before publishing a receipt keyed by the unchanged protocol TxnId.
 Physical version names have no transaction-ordering meaning.
@@ -377,23 +379,26 @@ retained native readers. Fresh literals and independent copies still receive
 caller-delegated workspace roots. Collections expose no separate sync operation:
 construction, commit, and finalization own their durability barriers.
 
-BTree, Table, and Tensor share private version bookkeeping containing only pending
-versions, committed decisions, compacted runs, publication health, and the finalized frontier. Canonical native handles
-and semaphores belong to each concrete collection outside the version-state lock.
+BTree, Table, and Tensor share private version bookkeeping containing pending
+versions, committed decisions, compacted runs, publication health, and the
+finalized frontier. Canonical native handles and semaphores belong to each
+concrete collection outside the version-state lock.
 Immutable schema inspection and durability access never acquire that lock. Native
 handles are shared by Arc, so cloning a collection does not clone its index maps.
 Scoped operations borrow native handles; retained snapshots clone their Arc.
 
 The shared bookkeeping implements visibility and lifecycle ordering once. Concrete
-collections supply scoped callbacks for delta construction, immutable merging,
-and reservation release, all outside the bookkeeping lock. The lock and pending
-maps stay private to persistence. Tensor can synchronously inspect or compare a
-pending generation under that lock; native merging runs after unlocking. Successful
-duplicate decisions still release reservations, while stale finalization invokes
-neither application nor release. Superseded deltas are dropped outside
-the state lock. Concrete collections retain reservation admission, creation,
-loading, owner-local staging, hashing, copying and restoration. Shared native
-publication handles descriptor and receipt I/O without traversing payloads.
+owners delegate to it with their semaphore, and native deltas provide their
+allocation and size. Owners choose the reservation range. The shared admission
+path checks eligibility before acquiring a read permit and revalidates during
+snapshot capture. Capacity waits, delta construction, and merging run outside
+the bookkeeping lock. The lock and pending maps stay private to persistence.
+Tensor can synchronously inspect or compare a pending generation under that lock;
+native merging runs after unlocking. Successful duplicate decisions still release
+reservations, while stale finalization invokes neither application nor release.
+Superseded deltas are dropped outside the state lock. Concrete collections retain
+creation, loading, owner-local staging, hashing, copying and restoration. Shared
+native publication handles descriptor and receipt I/O without traversing payloads.
 
 `CopyFrom::copy_from(txn, dir, source)` constructs an independent transactional
 collection by recursively delegating to its concrete owner. Sources are borrowed
@@ -530,10 +535,9 @@ errors; existing scalar GET and complete-reduction results remain Numbers. Nativ
 fensor views retain their own capabilities. Validation does not materialize values
 or change numerical policy.
 
-Native literal constructors check supplied element bytes against the delegated
-`materialized_tensor_bytes` allowance after allocation. This is not an aggregate
-memory bound or a limit on streamed logical size. Streamed construction and copying
-use fensor's storage-block capacity independently of this whole-value allowance.
+`Collection::create` and `Collection::load` delegate to the Tensor owner. Streamed
+construction and copying use fensor's storage-block capacity. The owner retains
+block geometry across reopening.
 
 Tensor POST handlers consume recognized parameters and reject leftover keys before
 snapshot acquisition or numerical execution. Missing/invalid recognized arguments

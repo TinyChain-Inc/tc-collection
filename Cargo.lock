@@ -535,6 +535,7 @@ dependencies = [
  "get-size",
  "hex",
  "safecast",
+ "uuid",
 ]
 
 [[package]]
@@ -1186,6 +1187,7 @@ dependencies = [
  "freqfs",
  "futures",
  "get-size",
+ "hr-id",
  "number-general",
  "pathlink",
  "safecast",

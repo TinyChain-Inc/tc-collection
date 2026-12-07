@@ -11,6 +11,62 @@ use crate::tensor::Tensor;
 use crate::tensor::tests::{create, setup};
 use crate::{Restore, StorageContext};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn failed_compaction_preserves_published_versions() {
+    use crate::test::tensor::id;
+
+    Box::pin(async {
+        for (sparse, whole, corrupt_newer) in [
+            (false, false, false),
+            (true, false, false),
+            (true, true, false),
+            (true, true, true),
+        ] {
+            let (_, txn) = setup().await;
+            let (tensor, _) = create(&txn, vec![4].into(), sparse, 2).await;
+            tensor.write_value(&txn, &[0], 1.0.into()).await.unwrap();
+            tensor.write_value(&txn, &[2], 1.0.into()).await.unwrap();
+            tensor.commit(txn.id()).await.unwrap();
+            tensor.finalize(&txn.id()).await.unwrap();
+            let Tensor::F64(value) = &tensor else {
+                unreachable!()
+            };
+            let old = value.base().unwrap().snapshot(id(12)).unwrap();
+            let next = txn.at(11);
+            if whole {
+                if !corrupt_newer {
+                    corrupt_block(value.base().unwrap(), id(12), &[2]).await;
+                }
+                let fill = if corrupt_newer { 2.0 } else { 0.0 };
+                tensor.fill(&next, fill.into()).await.unwrap();
+            } else {
+                tensor.write_value(&next, &[0], 3.0.into()).await.unwrap();
+                tensor.write_value(&next, &[2], 7.0.into()).await.unwrap();
+            }
+            tensor.commit(next.id()).await.unwrap();
+            if !whole || corrupt_newer {
+                corrupt_block(value.base().unwrap(), id(12), &[2]).await;
+            }
+            assert!(
+                tensor
+                    .finalize(&next.id())
+                    .await
+                    .unwrap_err()
+                    .requires_recovery()
+            );
+            assert_eq!(old.read_logical_block(0).await.unwrap()[0], 1.0);
+            assert!(
+                tensor
+                    .read_value(id(12), &[0])
+                    .await
+                    .unwrap_err()
+                    .requires_recovery()
+            );
+        }
+    })
+    .await;
+}
+
 impl<F: crate::CollectionFile, T: fensor::TensorElement> super::Delta<F, T> {
     fn zeros(&self) -> &super::Zeros<F> {
         self.zeros.as_ref().expect("partial delta fixture")
@@ -1088,7 +1144,7 @@ async fn vacant_publication_adopts_staged_ownership_without_replaying_blocks() {
             assert_eq!(Arc::strong_count(&patch.generation), 1);
             drop(copy);
             assert_eq!(Arc::strong_count(&patch), 1);
-            assert!(owner.snapshot(txn.id(), None).unwrap()._permit.is_none());
+            assert!(owner.snapshot(txn.id()).unwrap()._permit.is_none());
             patch
                 .write(0, Some(vec![7.; owner.geometry().block_len(0).unwrap()]))
                 .await
@@ -1812,7 +1868,7 @@ async fn whole_replacement_retains_coverage_through_patches_and_compaction() {
         tensor.commit(next.id()).await.unwrap();
         assert_eq!(tensor.read_value(id(12), &[1]).await.unwrap(), 5.0.into());
 
-        let snapshot = owner.snapshot(id(12), None).unwrap();
+        let snapshot = owner.snapshot(id(12)).unwrap();
         let mut keys = snapshot.occupied_blocks(0..3);
         drop(snapshot);
         tensor.finalize(&next.id()).await.unwrap();
@@ -1851,12 +1907,12 @@ async fn cutoff_reuses_whole_allocation_and_preserves_snapshots() {
             let owner = access.base().unwrap();
             tensor.write_value(&txn, &[0], 7.0.into()).await.unwrap();
             tensor.commit(txn.id()).await.unwrap();
-            let old = owner.snapshot(txn.id(), None).unwrap();
+            let old = owner.snapshot(txn.id()).unwrap();
             let replacement = txn.at(11);
             tensor.fill(&replacement, fill.into()).await.unwrap();
             tensor.commit(replacement.id()).await.unwrap();
 
-            let expected = owner.snapshot(replacement.id(), None).unwrap().deltas[0]
+            let expected = owner.snapshot(replacement.id()).unwrap().deltas[0]
                 .storage
                 .id()
                 .clone();
@@ -1879,7 +1935,7 @@ async fn cutoff_reuses_whole_allocation_and_preserves_snapshots() {
             let Tensor::F64(access) = &reopened else {
                 unreachable!()
             };
-            let snapshot = access.base().unwrap().snapshot(id(12), None).unwrap();
+            let snapshot = access.base().unwrap().snapshot(id(12)).unwrap();
             assert_eq!(snapshot.deltas.len(), 1);
             assert_eq!(snapshot.deltas[0].storage.id(), &expected);
             assert_eq!(values(&reopened, id(12)).await, [fill; 4]);
@@ -2015,7 +2071,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
             let previous = owner.versions.pending_for_test(later.id());
 
             if !sparse {
-                let snapshot = owner.snapshot(later.id(), None).unwrap();
+                let snapshot = owner.snapshot(later.id()).unwrap();
                 assert!(matches!(
                     snapshot.occupied_blocks(0..3).next().await,
                     Some(Err(fensor::Error::InvalidLayout(_)))
@@ -2033,7 +2089,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
 
             assert_eq!(values(&tensor, later.id()).await, [3.; 5]);
             if !sparse {
-                let snapshot = owner.snapshot(later.id(), None).unwrap();
+                let snapshot = owner.snapshot(later.id()).unwrap();
                 assert!(matches!(
                     snapshot.occupied_blocks(0..3).next().await,
                     Some(Err(fensor::Error::InvalidLayout(_)))
@@ -2121,7 +2177,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
             )
             .unwrap();
 
-            let tensor = Tensor::<crate::test::tensor::Txn>::create(
+            let tensor = crate::tensor::fixture::create::<crate::test::tensor::Txn>(
                 txn.subcontext_unique().context().await.unwrap(),
                 schema,
                 2,

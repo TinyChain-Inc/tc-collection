@@ -240,10 +240,10 @@ async fn before_after_deltas_preserve_indexes_ties_and_repeated_changes() {
         .await
         .unwrap();
 
-    let order = vec!["value".parse().unwrap()];
+    let order = ["value".parse().unwrap()];
     for reverse in [false, true] {
         let rows = table
-            .rows(writer.id(), Range::default(), order.clone(), reverse)
+            .rows(writer.id(), Range::default(), &order, reverse)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -274,7 +274,7 @@ async fn before_after_deltas_preserve_indexes_ties_and_repeated_changes() {
 
         assert!(
             table
-                .rows(writer.id(), range, order.clone(), false)
+                .rows(writer.id(), range, &order, false)
                 .await
                 .unwrap()
                 .try_next()
@@ -602,7 +602,7 @@ async fn equal_norm_keys_preserve_identity_and_range_selection() {
             .collect();
 
         let selected = table
-            .rows(txn.id(), range, Vec::new(), false)
+            .rows(txn.id(), range, &[], false)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -623,7 +623,7 @@ async fn equal_norm_keys_preserve_identity_and_range_selection() {
 
     for reverse in [false, true] {
         let rows = table
-            .rows(later.id(), Range::default(), Vec::new(), reverse)
+            .rows(later.id(), Range::default(), &[], reverse)
             .await
             .unwrap()
             .try_collect::<Vec<_>>()
@@ -644,7 +644,7 @@ async fn equal_norm_keys_preserve_identity_and_range_selection() {
 
     table.delete_row(&later, vec![right.clone()]).await.unwrap();
     let rows = table
-        .rows(later.id(), Range::default(), Vec::new(), false)
+        .rows(later.id(), Range::default(), &[], false)
         .await
         .unwrap()
         .try_collect::<Vec<_>>()
@@ -742,7 +742,7 @@ async fn deep_visible_versions_use_normal_worker_stacks() {
                 let read_id = TxnId::from_parts(NetworkTime::from_nanos(1), 4096);
                 eprintln!("{phase}: constructing visible stream");
                 let mut stream = collection
-                    .rows(read_id, Range::default(), vec![], false)
+                    .rows(read_id, Range::default(), &[], false)
                     .await
                     .unwrap();
 
@@ -1008,7 +1008,7 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
             let key = if reverse { 2 } else { 1 };
 
             let held = target
-                .rows(txn.id(), Range::default(), vec![], false)
+                .rows(txn.id(), Range::default(), &[], false)
                 .await
                 .unwrap();
 

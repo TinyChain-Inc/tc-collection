@@ -22,9 +22,8 @@ use tc_value::{Value, ValueCollator};
 
 use super::BTree;
 use super::schema::BTreeSchema;
-use crate::persistence::Versions;
 use crate::persistence::storage::{Allocation, Store};
-use crate::stream::ReadSnapshot;
+use crate::persistence::{NativeDelta, Versions};
 
 fn invalid_input_error(message: impl fmt::Display) -> std::io::Error {
     std::io::Error::new(
@@ -97,6 +96,7 @@ async fn delete_key<F: crate::CollectionFile>(
 }
 
 struct Delta<F: crate::CollectionFile> {
+    // Readers retain this lease while traversing a version after compaction.
     storage: Arc<Allocation<F>>,
     // Inserts win over deletes within this transaction. Keeping a deletion marker
     // after reinsertion is intentional: applying deletes before inserts produces
@@ -128,20 +128,6 @@ impl<F: crate::CollectionFile> Delta<F> {
             inserts,
             deletes,
         }))
-    }
-
-    async fn units(&self) -> std::io::Result<u64> {
-        let mut units = 0u64;
-        for tree in [&self.inserts, &self.deletes] {
-            let mut keys = key_stream_in(tree, (Bound::Unbounded, Bound::Unbounded), false).await?;
-            while keys.try_next().await?.is_some() {
-                units = units
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
-            }
-        }
-
-        Ok(units)
     }
 
     async fn merge_into(
@@ -233,7 +219,7 @@ pub struct BTreeBase<Txn: crate::StorageContext> {
         b_tree::RangeCollator<ValueCollator>,
         txn_lock::set::Range<Vec<Value>>,
     >,
-    txn: PhantomData<fn() -> Txn>,
+    txn: PhantomData<Txn>,
 }
 
 impl<Txn: crate::StorageContext> Clone for BTreeBase<Txn> {
@@ -262,36 +248,12 @@ impl<Txn: crate::StorageContext> fmt::Debug for BTreeBase<Txn> {
 }
 
 impl<Txn: crate::StorageContext> BTreeBase<Txn> {
-    /// Acquire ordering capacity and capture visibility in one admission operation.
-    async fn read_snapshot(
-        &self,
-        id: TxnId,
-        range: txn_lock::set::Range<Vec<Value>>,
-    ) -> TCResult<ReadSnapshot<Delta<Txn::File>>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.read(id, range).await?;
-        let snapshot = self.versions.visible_snapshot(id)?;
-        Ok((permit, snapshot))
-    }
-
-    fn try_read_snapshot(
-        &self,
-        id: TxnId,
-        range: txn_lock::set::Range<Vec<Value>>,
-    ) -> TCResult<ReadSnapshot<Delta<Txn::File>>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.try_read(id, range)?;
-        let snapshot = self.versions.visible_snapshot(id)?;
-        Ok((permit, snapshot))
-    }
-
     fn try_acquire_write_permit(
         &self,
         id: TxnId,
         range: txn_lock::set::Range<Vec<Value>>,
     ) -> TCResult<txn_lock::semaphore::PermitWrite<txn_lock::set::Range<Vec<Value>>>> {
-        self.versions
-            .reserve_ordered_write(id, || self.semaphore.try_write(id, range))
+        self.versions.try_write(&self.semaphore, id, range)
     }
 
     /// Create in empty caller-delegated storage.
@@ -376,7 +338,7 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
         Replayed: std::future::Future<Output = TCResult<()>> + Send,
     {
         self.versions
-            .recover(id, replay, || tc_ir::Transact::commit(self, id))
+            .recover(&self.store, &self.semaphore, id, replay)
             .await
     }
 
@@ -392,7 +354,8 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
         reverse: bool,
     ) -> TCResult<super::Keys> {
         let (permit, snapshot) = self
-            .read_snapshot(txn_id, txn_lock::set::Range::All)
+            .versions
+            .read_snapshot(&self.semaphore, txn_id, txn_lock::set::Range::All)
             .await?;
 
         let stream = Self::visible_keys(self.canonical.clone(), snapshot, bounds, reverse).await?;
@@ -709,32 +672,39 @@ impl<Txn: crate::StorageContext> BTreeSlice<Txn> {
     }
 }
 
+impl<F: crate::CollectionFile> NativeDelta for Delta<F> {
+    type File = F;
+
+    fn allocation(&self) -> &Arc<Allocation<F>> {
+        &self.storage
+    }
+
+    async fn units(&self) -> std::io::Result<u64> {
+        let mut units = 0u64;
+        for tree in [&self.inserts, &self.deletes] {
+            let mut keys = key_stream_in(tree, (Bound::Unbounded, Bound::Unbounded), false).await?;
+            while keys.try_next().await?.is_some() {
+                units = units
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
+            }
+        }
+
+        Ok(units)
+    }
+}
+
 impl<Txn: crate::StorageContext> Transact for BTreeBase<Txn> {
     async fn commit(&self, txn_id: TxnId) -> TCResult<()> {
-        // Persist the native delta and receipt before publishing visibility and
-        // releasing this transaction's reservations.
         self.versions
-            .commit_durable(
-                &self.store,
-                txn_id,
-                |delta| async move { Ok((delta.storage.clone(), delta.units().await?)) },
-                || self.semaphore.finalize(&txn_id, false).map_err(Into::into),
-            )
+            .commit_durable(&self.store, &self.semaphore, txn_id)
             .await
     }
 
     async fn rollback(&self, txn_id: &TxnId) -> TCResult<()> {
-        let discarded = self.versions.rollback(*txn_id, || {
-            self.semaphore.finalize(txn_id, false).map_err(Into::into)
-        })?;
-
-        if let Some(delta) = discarded {
-            let allocation = delta.storage.id().clone();
-            drop(delta);
-            self.store.discard(&allocation).await?;
-        }
-
-        Ok(())
+        self.versions
+            .rollback_durable(&self.store, &self.semaphore, txn_id)
+            .await
     }
 
     async fn finalize(&self, txn_id: &TxnId) -> TCResult<()> {
@@ -743,17 +713,17 @@ impl<Txn: crate::StorageContext> Transact for BTreeBase<Txn> {
         self.versions
             .finalize_durable(
                 &self.store,
+                &self.semaphore,
                 *txn_id,
                 |older, newer, complete_prefix| async move {
                     let storage = self.store.allocate().await?;
-                    let output = Delta::create(self.schema().clone(), storage.clone()).await?;
+                    let output = Delta::create(self.schema().clone(), storage).await?;
                     let base = complete_prefix.then_some(self.canonical.as_ref());
                     older.merge_into(&output, base).await?;
                     newer.merge_into(&output, base).await?;
                     let units = output.units().await?;
-                    Ok((output, Some((storage, units))))
+                    Ok((output, Some(units)))
                 },
-                || self.semaphore.finalize(txn_id, true).map_err(Into::into),
             )
             .await
     }
@@ -813,7 +783,9 @@ impl<Txn: crate::StorageContext> crate::Restore for BTreeBase<Txn> {
         // successful publication below replaces that delta in its entirety.
 
         let (source_permit, source_snapshot) =
-            source.try_read_snapshot(id, txn_lock::set::Range::All)?;
+            source
+                .versions
+                .try_read_snapshot(&source.semaphore, id, txn_lock::set::Range::All)?;
 
         let stream = Self::visible_keys(
             source.canonical.clone(),

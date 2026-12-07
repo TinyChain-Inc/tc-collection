@@ -75,7 +75,7 @@ impl<Txn: crate::StorageContext> TableSlice<Txn> {
 
     pub(super) async fn rows(&self, id: TxnId) -> TCResult<Rows> {
         self.table
-            .rows(id, self.range.clone(), self.order.clone(), self.reverse)
+            .rows(id, self.range.clone(), &self.order, self.reverse)
             .await
     }
 }

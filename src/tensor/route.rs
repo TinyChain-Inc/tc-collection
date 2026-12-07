@@ -16,15 +16,11 @@ use crate::{Collection, CollectionState, StorageContext};
 macro_rules! unary_handler {
     ($($(#[$attr:meta])* $handler:ident => $method:ident),* $(,)?) => {
         $($(#[$attr])*
-        pub(super) struct $handler<'a, Txn: $crate::StorageContext>(
-            pub(super) &'a $crate::tensor::Tensor<Txn>,
-        );
+        struct $handler<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 
         $(#[$attr])*
-        impl<'a, S, Txn> tc_ir::Handler<'a, S> for $handler<'a, Txn>
-        where
-            S: $crate::CollectionState<Txn = Txn>,
-            Txn: $crate::StorageContext,
+        impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
+            for $handler<'a, Txn>
         {
             fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, S>>
             where
@@ -32,8 +28,8 @@ macro_rules! unary_handler {
             {
                 Some(Box::new(move |txn, params| {
                     Box::pin(async move {
-                        super::no_parameters(&params)?;
-                        Ok(super::state(self.0.$method(txn.id()).await?))
+                        no_parameters(&params)?;
+                        Ok(state(self.0.$method(txn.id()).await?))
                     })
                 }))
             }
@@ -44,20 +40,6 @@ macro_rules! unary_handler {
 mod binary;
 mod reduce;
 mod transform;
-mod unary;
-
-use binary::{Add, And, Cond, Div, Eq, Ge, Gt, Le, Log, Lt, Mul, Ne, Or, Pow, Rem, Sub, Xor};
-use reduce::{All, Any, BroadcastReduce, Max, Mean, Min, Norm, Product, Std, Sum};
-use transform::{
-    AsDense, Broadcast, Cast, Copy, Diag, ExpandDims, Flip, Matmul, Mt, Reshape, Squeeze, Transpose,
-};
-#[cfg(feature = "complex")]
-use transform::{Fft, Fft2, Ifft, Ifft2, Mh};
-use unary::{
-    Abs, Acos, Asin, Atan, Cos, Cosh, Exp, IsInf, IsNan, Ln, Not, Round, Sin, Sinh, Tan, Tanh,
-};
-#[cfg(feature = "complex")]
-use unary::{Angle, Conj, Im, Re};
 
 struct Root<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 struct Dtype<'a, Txn: StorageContext>(&'a Tensor<Txn>);
@@ -65,92 +47,123 @@ struct Shape<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 struct Size<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 struct Ndim<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 
-impl<S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Route<S> for Tensor<Txn> {
-    fn route<'a>(&'a self, path: &[PathSegment]) -> Option<Box<dyn tc_ir::Handler<'a, S> + 'a>> {
-        match path {
-            [] => Some(Box::new(Root(self))),
-            [segment] => match segment.as_str() {
-                "add" => Some(Box::new(Add(self))),
-                "sub" => Some(Box::new(Sub(self))),
-                "mul" => Some(Box::new(Mul(self))),
-                "div" => Some(Box::new(Div(self))),
-                "pow" => Some(Box::new(Pow(self))),
-                "rem" => Some(Box::new(Rem(self))),
-                "log" => Some(Box::new(Log(self))),
-                "eq" => Some(Box::new(Eq(self))),
-                "ne" => Some(Box::new(Ne(self))),
-                "gt" => Some(Box::new(Gt(self))),
-                "ge" => Some(Box::new(Ge(self))),
-                "lt" => Some(Box::new(Lt(self))),
-                "le" => Some(Box::new(Le(self))),
-                "and" => Some(Box::new(And(self))),
-                "or" => Some(Box::new(Or(self))),
-                "xor" => Some(Box::new(Xor(self))),
-                "matmul" => Some(Box::new(Matmul(self))),
-                "not" => Some(Box::new(Not(self))),
-                "abs" => Some(Box::new(Abs(self))),
-                "exp" => Some(Box::new(Exp(self))),
-                "ln" => Some(Box::new(Ln(self))),
-                "round" => Some(Box::new(Round(self))),
-                "sin" => Some(Box::new(Sin(self))),
-                "asin" => Some(Box::new(Asin(self))),
-                "sinh" => Some(Box::new(Sinh(self))),
-                "cos" => Some(Box::new(Cos(self))),
-                "acos" => Some(Box::new(Acos(self))),
-                "cosh" => Some(Box::new(Cosh(self))),
-                "tan" => Some(Box::new(Tan(self))),
-                "atan" => Some(Box::new(Atan(self))),
-                "tanh" => Some(Box::new(Tanh(self))),
-                "is_nan" => Some(Box::new(IsNan(self))),
-                "is_inf" => Some(Box::new(IsInf(self))),
-                "mt" => Some(Box::new(Mt(self))),
-                "diag" => Some(Box::new(Diag(self))),
-                #[cfg(feature = "complex")]
-                "conj" => Some(Box::new(Conj(self))),
-                #[cfg(feature = "complex")]
-                "re" => Some(Box::new(Re(self))),
-                #[cfg(feature = "complex")]
-                "im" => Some(Box::new(Im(self))),
-                #[cfg(feature = "complex")]
-                "angle" => Some(Box::new(Angle(self))),
-                #[cfg(feature = "complex")]
-                "mh" => Some(Box::new(Mh(self))),
-                #[cfg(feature = "complex")]
-                "fft2" => Some(Box::new(Fft2(self))),
-                #[cfg(feature = "complex")]
-                "ifft2" => Some(Box::new(Ifft2(self))),
-                #[cfg(feature = "complex")]
-                "fft" => Some(Box::new(Fft(self))),
-                #[cfg(feature = "complex")]
-                "ifft" => Some(Box::new(Ifft(self))),
-                "sum" => Some(Box::new(Sum(self))),
-                "product" => Some(Box::new(Product(self))),
-                "min" => Some(Box::new(Min(self))),
-                "max" => Some(Box::new(Max(self))),
-                "mean" => Some(Box::new(Mean(self))),
-                "norm" => Some(Box::new(Norm(self))),
-                "std" => Some(Box::new(Std(self))),
-                "dtype" => Some(Box::new(Dtype(self))),
-                "shape" => Some(Box::new(Shape(self))),
-                "size" => Some(Box::new(Size(self))),
-                "ndim" => Some(Box::new(Ndim(self))),
-                "reshape" => Some(Box::new(Reshape(self))),
-                "broadcast" => Some(Box::new(Broadcast(self))),
-                "expand_dims" => Some(Box::new(ExpandDims(self))),
-                "squeeze" => Some(Box::new(Squeeze(self))),
-                "flip" => Some(Box::new(Flip(self))),
-                "cast" => Some(Box::new(Cast(self))),
-                "transpose" => Some(Box::new(Transpose(self))),
-                "all" => Some(Box::new(All(self))),
-                "any" => Some(Box::new(Any(self))),
-                "cond" => Some(Box::new(Cond(self))),
-                "broadcast_reduce" => Some(Box::new(BroadcastReduce(self))),
-                "copy" => Some(Box::new(Copy(self))),
-                "as_dense" => Some(Box::new(AsDense(self))),
-                _ => None,
-            },
-            _ => None,
+macro_rules! tensor_routes {
+    (
+        unary { $($(#[$attr:meta])* $unary_path:literal => $unary:ident($unary_method:ident),)* }
+        binary { $($binary_path:literal => $binary:ident($binary_method:ident, $scalar:ident),)* }
+        reduce { $($reduce_path:literal => $reduce:ident($reduce_method:ident),)* }
+        other { $($path:literal => $handler:path,)* }
+    ) => {
+        unary_handler! { $($(#[$attr])* $unary => $unary_method,)* }
+        binary::binary_handler! { $($binary => $binary_method, $scalar;)* }
+        reduce::reduce_handler! { $($reduce => $reduce_method,)* }
+
+        impl<S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Route<S> for Tensor<Txn> {
+            fn route<'a>(
+                &'a self,
+                path: &[PathSegment],
+            ) -> Option<Box<dyn tc_ir::Handler<'a, S> + 'a>> {
+                match path {
+                    [] => Some(Box::new(Root(self))),
+                    [segment] => match segment.as_str() {
+                        $($(#[$attr])* $unary_path => Some(Box::new($unary(self))),)*
+                        $($binary_path => Some(Box::new($binary(self))),)*
+                        $($reduce_path => Some(Box::new($reduce(self))),)*
+                        $($path => Some(Box::new($handler(self))),)*
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            }
         }
+    };
+}
+
+tensor_routes! {
+    unary {
+        "not" => Not(not),
+        "abs" => Abs(abs),
+        "exp" => Exp(exp),
+        "ln" => Ln(ln),
+        "round" => Round(round),
+        "sin" => Sin(sin),
+        "asin" => Asin(asin),
+        "sinh" => Sinh(sinh),
+        "cos" => Cos(cos),
+        "acos" => Acos(acos),
+        "cosh" => Cosh(cosh),
+        "tan" => Tan(tan),
+        "atan" => Atan(atan),
+        "tanh" => Tanh(tanh),
+        "is_nan" => IsNan(is_nan),
+        "is_inf" => IsInf(is_inf),
+        "mt" => Mt(mt),
+        "diag" => Diag(diag),
+        #[cfg(feature = "complex")]
+        "conj" => Conj(conj),
+        #[cfg(feature = "complex")]
+        "re" => Re(re),
+        #[cfg(feature = "complex")]
+        "im" => Im(im),
+        #[cfg(feature = "complex")]
+        "angle" => Angle(angle),
+        #[cfg(feature = "complex")]
+        "mh" => Mh(mh),
+        #[cfg(feature = "complex")]
+        "fft" => Fft(fft),
+        #[cfg(feature = "complex")]
+        "ifft" => Ifft(ifft),
+        #[cfg(feature = "complex")]
+        "fft2" => Fft2(fft2),
+        #[cfg(feature = "complex")]
+        "ifft2" => Ifft2(ifft2),
+    }
+    binary {
+        "add" => Add(add, add_scalar),
+        "sub" => Sub(sub, sub_scalar),
+        "mul" => Mul(mul, mul_scalar),
+        "div" => Div(div, div_scalar),
+        "pow" => Pow(pow, pow_scalar),
+        "rem" => Rem(rem, rem_scalar),
+        "log" => Log(log, log_scalar),
+        "eq" => Eq(eq, eq_scalar),
+        "ne" => Ne(ne, ne_scalar),
+        "gt" => Gt(gt, gt_scalar),
+        "ge" => Ge(ge, ge_scalar),
+        "lt" => Lt(lt, lt_scalar),
+        "le" => Le(le, le_scalar),
+        "and" => And(and, and_scalar),
+        "or" => Or(or, or_scalar),
+        "xor" => Xor(xor, xor_scalar),
+    }
+    reduce {
+        "sum" => Sum(sum),
+        "product" => Product(product),
+        "min" => Min(min),
+        "max" => Max(max),
+        "mean" => Mean(mean),
+        "norm" => Norm(norm),
+        "std" => Std(std),
+    }
+    other {
+        "dtype" => Dtype,
+        "shape" => Shape,
+        "size" => Size,
+        "ndim" => Ndim,
+        "matmul" => transform::Matmul,
+        "reshape" => transform::Reshape,
+        "broadcast" => transform::Broadcast,
+        "expand_dims" => transform::ExpandDims,
+        "squeeze" => transform::Squeeze,
+        "flip" => transform::Flip,
+        "cast" => transform::Cast,
+        "transpose" => transform::Transpose,
+        "all" => reduce::All,
+        "any" => reduce::Any,
+        "cond" => binary::Cond,
+        "broadcast_reduce" => reduce::BroadcastReduce,
+        "copy" => transform::Copy,
+        "as_dense" => transform::AsDense,
     }
 }
 

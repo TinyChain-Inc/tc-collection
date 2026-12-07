@@ -11,10 +11,6 @@ use tc_ir::{NetworkTime, Transaction, TxnId};
 
 use super::{PersistentFile, StorageContext};
 
-// A generous but finite ceiling for ordinary literal construction. Tests of
-// materialization admission override it; this is not a cache residency target.
-pub const DEFAULT_MATERIALIZED_BYTES: usize = 256 * 1024 * 1024;
-
 #[derive(Debug)]
 pub struct TempRoot(PathBuf);
 
@@ -68,7 +64,6 @@ pub struct TestTxn {
     root: DirLock<PersistentFile>,
     path: Vec<String>,
     next: Arc<AtomicU64>,
-    materialized_bytes: usize,
     // Last field: release the directory handle before the cleanup owner.
     temp: Option<Arc<TempRoot>>,
 }
@@ -80,12 +75,11 @@ impl TestTxn {
             root,
             path: Vec::new(),
             next: Arc::new(AtomicU64::new(0)),
-            materialized_bytes: DEFAULT_MATERIALIZED_BYTES,
             temp: None,
         }
     }
 
-    pub fn owned(id: TxnId, capacity: usize, materialized_bytes: usize) -> (Arc<TempRoot>, Self) {
+    pub fn owned(id: TxnId, capacity: usize) -> (Arc<TempRoot>, Self) {
         let temp = TempRoot::new("txn");
         let cache = freqfs::Cache::<PersistentFile>::new(capacity, None, 0, Duration::from_secs(3));
         let root = cache
@@ -93,7 +87,6 @@ impl TestTxn {
             .expect("load transaction root");
 
         let mut txn = Self::new(id, root);
-        txn.materialized_bytes = materialized_bytes;
         txn.temp = Some(temp.clone());
         (temp, txn)
     }
@@ -151,9 +144,5 @@ impl StorageContext for TestTxn {
             "value-{}",
             self.next.fetch_add(1, Ordering::Relaxed)
         ))
-    }
-
-    fn materialized_tensor_bytes(&self) -> usize {
-        self.materialized_bytes
     }
 }

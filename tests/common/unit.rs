@@ -54,11 +54,9 @@ async fn transaction_fixture_isolates_equal_ids_and_shared_subcontexts() {
     use crate::StorageContext;
 
     let id = tensor::id(10);
-    let (left_root, left) =
-        TestTxn::owned(id, DEFAULT_CACHE_BYTES, storage::DEFAULT_MATERIALIZED_BYTES);
+    let (left_root, left) = TestTxn::owned(id, DEFAULT_CACHE_BYTES);
 
-    let (right_root, right) =
-        TestTxn::owned(id, DEFAULT_CACHE_BYTES, storage::DEFAULT_MATERIALIZED_BYTES);
+    let (right_root, right) = TestTxn::owned(id, DEFAULT_CACHE_BYTES);
 
     assert_ne!(left_root.as_ref().as_ref(), right_root.as_ref().as_ref());
     assert_eq!(left.id(), right.id());
@@ -100,7 +98,6 @@ impl TestTxn {
         Self::owned(
             tc_ir::TxnId::from_parts(tc_ir::NetworkTime::from_nanos(1), nonce),
             DEFAULT_CACHE_BYTES,
-            storage::DEFAULT_MATERIALIZED_BYTES,
         )
         .1
     }

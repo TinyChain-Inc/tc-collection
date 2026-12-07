@@ -21,9 +21,8 @@ use super::Table;
 use super::schema::{TableIndexSchema, TableSchema};
 use super::stream::Rows;
 use super::view::TableSlice;
-use crate::persistence::Versions;
 use crate::persistence::storage::{Allocation, Store};
-use crate::stream::ReadSnapshot;
+use crate::persistence::{NativeDelta, Versions};
 
 type RowsResult = std::io::Result<BoxStream<'static, Result<Row<Value>, std::io::Error>>>;
 type TableFile<F> = TableLock<TableSchema, TableIndexSchema, ValueCollator, F>;
@@ -98,20 +97,6 @@ impl<F: crate::CollectionFile> Delta<F> {
             inserts,
             deletes,
         }))
-    }
-
-    async fn units(&self) -> std::io::Result<u64> {
-        let mut units = 0u64;
-        for table in [&self.inserts, &self.deletes] {
-            let mut rows = row_stream(table, Range::default(), &[], false).await?;
-            while rows.try_next().await?.is_some() {
-                units = units
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
-            }
-        }
-
-        Ok(units)
     }
 
     async fn lookup(&self, key: &[Value]) -> std::io::Result<Option<Option<Row<Value>>>> {
@@ -203,7 +188,7 @@ pub struct PersistentTable<Txn: crate::StorageContext> {
         b_tree::RangeCollator<ValueCollator>,
         txn_lock::set::Range<Vec<Value>>,
     >,
-    txn: PhantomData<fn() -> Txn>,
+    txn: PhantomData<Txn>,
 }
 
 impl<Txn: crate::StorageContext> Clone for PersistentTable<Txn> {
@@ -227,40 +212,16 @@ impl<Txn: crate::StorageContext> fmt::Debug for PersistentTable<Txn> {
 }
 
 impl<Txn: crate::StorageContext> PersistentTable<Txn> {
-    /// Acquire ordering capacity and capture visibility in one admission operation.
-    async fn read_snapshot(
-        &self,
-        id: TxnId,
-        range: txn_lock::set::Range<Vec<Value>>,
-    ) -> TCResult<ReadSnapshot<Delta<Txn::File>>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.read(id, range).await?;
-        let snapshot = self.versions.visible_snapshot(id)?;
-        Ok((permit, snapshot))
-    }
-
-    fn try_read_snapshot(
-        &self,
-        id: TxnId,
-        range: txn_lock::set::Range<Vec<Value>>,
-    ) -> TCResult<ReadSnapshot<Delta<Txn::File>>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.try_read(id, range)?;
-        let snapshot = self.versions.visible_snapshot(id)?;
-        Ok((permit, snapshot))
-    }
-
     fn try_acquire_write_permit(
         &self,
         id: TxnId,
         range: txn_lock::set::Range<Vec<Value>>,
     ) -> TCResult<txn_lock::semaphore::PermitWrite<txn_lock::set::Range<Vec<Value>>>> {
-        self.versions
-            .reserve_ordered_write(id, || self.semaphore.try_write(id, range))
+        self.versions.try_write(&self.semaphore, id, range)
     }
 
     /// Create in empty caller-delegated storage.
-    pub async fn try_new(
+    pub(crate) async fn try_new(
         persistent_dir: DirLock<Txn::File>,
         schema: TableSchema,
     ) -> std::io::Result<Self> {
@@ -287,7 +248,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         Ok(Self::from_store(persistent, store, Versions::new()))
     }
 
-    pub async fn load(
+    pub(crate) async fn load(
         persistent_dir: DirLock<Txn::File>,
         schema: TableSchema,
     ) -> std::io::Result<Self> {
@@ -341,7 +302,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         Replayed: std::future::Future<Output = TCResult<()>> + Send,
     {
         self.versions
-            .recover(id, replay, || tc_ir::Transact::commit(self, id))
+            .recover(&self.store, &self.semaphore, id, replay)
             .await
     }
 
@@ -444,28 +405,9 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         self.is_empty_in(txn_id, Range::default()).await
     }
 
-    pub async fn for_each_row_in_order<F>(
-        &self,
-        txn_id: TxnId,
-        range: Range<Id, Value>,
-        order: &[Id],
-        reverse: bool,
-        mut on_row: F,
-    ) -> TCResult<()>
-    where
-        F: FnMut(Row<Value>),
-    {
-        let mut rows = self.rows(txn_id, range, order.to_vec(), reverse).await?;
-        while let Some(row) = rows.try_next().await? {
-            on_row(row);
-        }
-
-        Ok(())
-    }
-
     pub async fn count_in(&self, txn_id: TxnId, range: Range<Id, Value>) -> TCResult<u64> {
         Ok(self
-            .rows(txn_id, range, Vec::new(), false)
+            .rows(txn_id, range, &[], false)
             .await?
             .try_count()
             .await?)
@@ -473,7 +415,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
 
     pub async fn is_empty_in(&self, txn_id: TxnId, range: Range<Id, Value>) -> TCResult<bool> {
         Ok(self
-            .rows(txn_id, range, Vec::new(), false)
+            .rows(txn_id, range, &[], false)
             .await?
             .try_is_empty()
             .await?)
@@ -481,7 +423,8 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
 
     /// Construct a permit-bound row stream over the visible state at `txn_id`.
     ///
-    /// Asynchronous setup acquires the read permit, snapshot, and native streams.
+    /// Asynchronous setup borrows the sort order and acquires the read permit,
+    /// snapshot, and native streams. The returned stream owns these resources.
     /// Subsequent rows are produced on demand by polling the returned [`Rows`].
     /// The permit is released on EOF, the first error, or drop.
     ///
@@ -490,14 +433,15 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         &self,
         txn_id: TxnId,
         range: Range<Id, Value>,
-        order: Vec<Id>,
+        order: &[Id],
         reverse: bool,
     ) -> TCResult<Rows> {
         let (permit, snapshot) = self
-            .read_snapshot(txn_id, txn_lock::set::Range::All)
+            .versions
+            .read_snapshot(&self.semaphore, txn_id, txn_lock::set::Range::All)
             .await?;
 
-        let stream = self.visible_rows(snapshot, range, &order, reverse).await?;
+        let stream = self.visible_rows(snapshot, range, order, reverse).await?;
 
         Ok(Rows::new(stream, permit))
     }
@@ -718,32 +662,39 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
     }
 }
 
+impl<F: crate::CollectionFile> NativeDelta for Delta<F> {
+    type File = F;
+
+    fn allocation(&self) -> &Arc<Allocation<F>> {
+        &self.storage
+    }
+
+    async fn units(&self) -> std::io::Result<u64> {
+        let mut units = 0u64;
+        for table in [&self.inserts, &self.deletes] {
+            let mut rows = row_stream(table, Range::default(), &[], false).await?;
+            while rows.try_next().await?.is_some() {
+                units = units
+                    .checked_add(1)
+                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
+            }
+        }
+
+        Ok(units)
+    }
+}
+
 impl<Txn: crate::StorageContext> Transact for PersistentTable<Txn> {
     async fn commit(&self, txn_id: TxnId) -> TCResult<()> {
-        // Persist the native delta and receipt before publishing visibility and
-        // releasing this transaction's reservations.
         self.versions
-            .commit_durable(
-                &self.store,
-                txn_id,
-                |delta| async move { Ok((delta.storage.clone(), delta.units().await?)) },
-                || self.semaphore.finalize(&txn_id, false).map_err(Into::into),
-            )
+            .commit_durable(&self.store, &self.semaphore, txn_id)
             .await
     }
 
     async fn rollback(&self, txn_id: &TxnId) -> TCResult<()> {
-        let discarded = self.versions.rollback(*txn_id, || {
-            self.semaphore.finalize(txn_id, false).map_err(Into::into)
-        })?;
-
-        if let Some(delta) = discarded {
-            let allocation = delta.storage.id().clone();
-            drop(delta);
-            self.store.discard(&allocation).await?;
-        }
-
-        Ok(())
+        self.versions
+            .rollback_durable(&self.store, &self.semaphore, txn_id)
+            .await
     }
 
     async fn finalize(&self, txn_id: &TxnId) -> TCResult<()> {
@@ -752,16 +703,16 @@ impl<Txn: crate::StorageContext> Transact for PersistentTable<Txn> {
         self.versions
             .finalize_durable(
                 &self.store,
+                &self.semaphore,
                 *txn_id,
                 |older, newer, _complete_prefix| async move {
                     let storage = self.store.allocate().await?;
-                    let output = Delta::create(self.schema().clone(), storage.clone()).await?;
+                    let output = Delta::create(self.schema().clone(), storage).await?;
                     older.apply_to_pending(&output).await?;
                     newer.apply_to_pending(&output).await?;
                     let units = output.units().await?;
-                    Ok((output, Some((storage, units))))
+                    Ok((output, Some(units)))
                 },
-                || self.semaphore.finalize(txn_id, true).map_err(Into::into),
             )
             .await
     }
@@ -793,7 +744,9 @@ impl<Txn: crate::StorageContext> crate::Restore for PersistentTable<Txn> {
         // the restored rows with earlier writes in this transaction.
 
         let (source_permit, source_snapshot) =
-            source.try_read_snapshot(id, txn_lock::set::Range::All)?;
+            source
+                .versions
+                .try_read_snapshot(&source.semaphore, id, txn_lock::set::Range::All)?;
 
         let stream = source
             .visible_rows(source_snapshot, Range::default(), &[], false)

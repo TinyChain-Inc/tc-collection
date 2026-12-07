@@ -7,17 +7,17 @@ use tc_ir::Map;
 use tc_value::Value;
 
 use super::super::{Tensor, TensorReduceResult};
-use super::{axes, no_parameters, optional, parameter, shape, state};
+use super::{no_parameters, optional, parameter, shape, state};
 use crate::{CollectionState, StorageContext};
 
-fn reduction<S: CollectionState>(value: TensorReduceResult<S::Txn>) -> S {
+pub(super) fn reduction<S: CollectionState>(value: TensorReduceResult<S::Txn>) -> S {
     match value {
         TensorReduceResult::Scalar(number) => S::from(Value::Number(number)),
         TensorReduceResult::Tensor(tensor) => state(tensor),
     }
 }
 
-fn keepdims<S: CollectionState>(params: &mut Map<S>) -> TCResult<bool> {
+pub(super) fn keepdims<S: CollectionState>(params: &mut Map<S>) -> TCResult<bool> {
     match optional(params, "keepdims")
         .map(CollectionState::into_value)
         .transpose()?
@@ -30,7 +30,7 @@ fn keepdims<S: CollectionState>(params: &mut Map<S>) -> TCResult<bool> {
 
 macro_rules! reduce_handler {
     ($($handler:ident => $method:ident),* $(,)?) => {
-        $(pub(super) struct $handler<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+        $(struct $handler<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 
         impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
             for $handler<'a, Txn>
@@ -42,9 +42,9 @@ macro_rules! reduce_handler {
                 Some(Box::new(move |txn, mut params| {
                     Box::pin(async move {
                         let axes = optional(&mut params, "axes").map(axes).transpose()?;
-                        let keepdims = keepdims(&mut params)?;
+                        let keepdims = reduce::keepdims(&mut params)?;
                         no_parameters(&params)?;
-                        Ok(reduction(self.0.$method(txn.id(), axes, keepdims).await?))
+                        Ok(reduce::reduction(self.0.$method(txn.id(), axes, keepdims).await?))
                     })
                 }))
             }
@@ -52,15 +52,7 @@ macro_rules! reduce_handler {
     };
 }
 
-reduce_handler! {
-    Sum => sum,
-    Product => product,
-    Min => min,
-    Max => max,
-    Mean => mean,
-    Norm => norm,
-    Std => std,
-}
+pub(super) use reduce_handler;
 
 pub(super) struct All<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
 

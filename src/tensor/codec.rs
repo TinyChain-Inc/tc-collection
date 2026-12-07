@@ -93,7 +93,7 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
                 TensorBase::<Txn, T>::from_values(&txn, schema, values).await
             };
 
-            native.map_err(InputError::decode)?
+            native.map_err(|error: InputError<D::Error>| error.decode(&txn))?
         }, dtype => return Err(de::Error::custom(format!("unsupported Tensor dtype {dtype}")))))
     }
 }
@@ -102,7 +102,6 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
 // normal conversion. Neither constructor needs to erase or spawn the input stream.
 enum InputError<E> {
     Decode(E),
-    Native(fensor::Error),
     Collection(TCError),
 }
 
@@ -114,16 +113,15 @@ impl<E> From<TCError> for InputError<E> {
 
 impl<E> From<fensor::Error> for InputError<E> {
     fn from(error: fensor::Error) -> Self {
-        Self::Native(error)
+        Self::Collection(error.into())
     }
 }
 
 impl<E: de::Error> InputError<E> {
-    fn decode(self) -> E {
+    fn decode(self, txn: &impl StorageContext) -> E {
         match self {
             Self::Decode(error) => error,
-            Self::Native(error) => E::custom(error),
-            Self::Collection(error) => E::custom(error),
+            Self::Collection(error) => E::custom(txn.storage_error(error)),
         }
     }
 }

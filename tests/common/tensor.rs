@@ -16,10 +16,6 @@ use super::{PersistentFile, StorageContext, Tensor, TensorSchema};
 // fixture memory. This is a reproducible baseline, not a measured optimum.
 pub const DEFAULT_CACHE_BYTES: usize = 256 * 1024;
 
-// Limit explicit Tensor materialization to 8,192 f64 values before metadata;
-// streaming larger logical tensors remains supported and is tested separately.
-const MATERIALIZED_BYTES: usize = 64 * 1024;
-
 pub fn id(n: u16) -> TxnId {
     TxnId::from_parts(NetworkTime::from_nanos(1), n)
 }
@@ -29,7 +25,7 @@ pub async fn setup() -> (Arc<TempRoot>, Txn) {
 }
 
 pub async fn setup_with_capacity(capacity: usize) -> (Arc<TempRoot>, Txn) {
-    Txn::owned(id(10), capacity, MATERIALIZED_BYTES)
+    Txn::owned(id(10), capacity)
 }
 
 pub async fn create(
@@ -42,7 +38,7 @@ pub async fn create(
     let axis = sparse.then_some(shape.len() - 1);
     let schema = TensorSchema::new(NumberType::Float(FloatType::F64), shape, axis).unwrap();
     (
-        Tensor::create(dir.clone(), schema, capacity)
+        crate::tensor::fixture::create(dir.clone(), schema, capacity)
             .boxed()
             .await
             .unwrap(),

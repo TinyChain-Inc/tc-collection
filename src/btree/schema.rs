@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use b_tree::Schema;
-use number_general::Number;
 use tc_error::{TCError, TCResult};
 use tc_value::{Value, ValueType};
 
@@ -9,7 +8,6 @@ use tc_value::{Value, ValueType};
 pub struct BTreeColumnSchema {
     pub name: String,
     pub dtype: ValueType,
-    pub max_size: Option<Number>,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]

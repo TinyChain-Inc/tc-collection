@@ -24,6 +24,7 @@ freqfs = { path = "../deps/freqfs", version = "0.13" }
 fensor = { path = "../deps/fensor" }
 futures = "0.3"
 get-size = "0.1"
+hr-id = { path = "../deps/hr-id", version = "0.7", features = ["uuid"] }
 number-general = { path = "../deps/number-general" }
 safecast = "0.2"
 tc-ir = { path = "../tc-ir" }
@@ -37,13 +38,3 @@ txn_lock = { path = "../deps/txn_lock" }
 [dev-dependencies]
 destream_json = { path = "../deps/destream_json", version = "0.15", default-features = false }
 umask = "2.1"
-
-[[test]]
-name = "tensor_benchmark"
-path = "tests/tensor_benchmark.rs"
-required-features = ["benchmarks"]
-
-[[test]]
-name = "persistence_benchmark"
-path = "tests/persistence_benchmark.rs"
-required-features = ["benchmarks"]

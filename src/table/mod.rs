@@ -93,7 +93,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
     /// Acquire a transaction-consistent guarded stream for this Table value.
     pub async fn rows(&self, id: TxnId) -> TCResult<Rows> {
         match self {
-            Self::File(table) => table.rows(id, Range::default(), Vec::new(), false).await,
+            Self::File(table) => table.rows(id, Range::default(), &[], false).await,
             Self::Slice(view) => view.rows(id).await,
             Self::Limited(view) => view.rows(id).await,
             Self::Selection(view) => view.rows(id).await,

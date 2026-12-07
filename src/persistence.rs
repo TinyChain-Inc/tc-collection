@@ -1,15 +1,26 @@
 //! Shared version visibility and lifecycle ordering; concrete collections own storage and reservations.
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::future::Future;
 use std::io;
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use collate::{Collate, OverlapsRange};
 use tc_error::TCResult;
 use tc_ir::TxnId;
+use txn_lock::semaphore::{PermitRead, PermitWrite, Semaphore};
 
 pub(crate) mod storage;
+
+pub(crate) trait NativeDelta {
+    type File: crate::CollectionFile;
+
+    fn allocation(&self) -> &Arc<storage::Allocation<Self::File>>;
+
+    fn units(&self) -> impl Future<Output = io::Result<u64>> + Send;
+}
 
 struct State<D> {
     // None records a committed decision without allocating an empty delta. Its
@@ -159,17 +170,18 @@ impl<D> Versions<D> {
         Ok(versions)
     }
 
-    pub async fn recover<Replay, Replayed, Commit, Committed>(
+    pub async fn recover<F, C, R, Replay, Replayed>(
         &self,
+        store: &storage::Store<F>,
+        semaphore: &Semaphore<TxnId, C, R>,
         id: TxnId,
         replay: Replay,
-        commit: Commit,
     ) -> TCResult<()>
     where
+        F: crate::CollectionFile,
+        D: NativeDelta<File = F>,
         Replay: FnOnce() -> Replayed,
         Replayed: Future<Output = TCResult<()>>,
-        Commit: FnOnce() -> Committed,
-        Committed: Future<Output = TCResult<()>>,
     {
         {
             let mut state = self.write_state();
@@ -200,20 +212,18 @@ impl<D> Versions<D> {
             replay().await?;
         }
 
-        commit().await
+        self.commit_durable(store, semaphore, id).await
     }
 
-    pub async fn commit_durable<F, Freeze, Frozen>(
+    pub async fn commit_durable<F, C, R>(
         &self,
         store: &storage::Store<F>,
+        semaphore: &Semaphore<TxnId, C, R>,
         id: TxnId,
-        freeze: Freeze,
-        release: impl FnOnce() -> TCResult<()>,
     ) -> TCResult<()>
     where
         F: crate::CollectionFile,
-        Freeze: FnOnce(Arc<D>) -> Frozen,
-        Frozen: Future<Output = TCResult<(Arc<storage::Allocation<F>>, u64)>>,
+        D: NativeDelta<File = F>,
     {
         let (committed, delta) = {
             let state = self.read_state();
@@ -225,7 +235,7 @@ impl<D> Versions<D> {
         };
 
         if committed {
-            return release();
+            return Ok(semaphore.finalize(&id, false)?);
         }
 
         let mut publication = Publication {
@@ -234,26 +244,68 @@ impl<D> Versions<D> {
         };
 
         if let Some(delta) = delta {
-            let (allocation, units) = freeze(delta).await?;
-            store.commit(id, &allocation, units).await?;
+            let units = delta.units().await?;
+            store.write_receipt(id, delta.allocation(), units).await?;
         }
 
-        self.commit(id, release)?;
+        {
+            // Callers have sealed mutations. The receipt is durable before the
+            // delta becomes visible, and retained snapshots keep their handles.
+            let mut state = self.write_state();
+            state.check_readable(id)?;
+            if !state.committed.contains_key(&id) {
+                let delta = state.pending.remove(&id);
+                state.committed.insert(id, delta);
+            }
+        }
+
+        semaphore.finalize(&id, false)?;
         publication.complete = true;
         Ok(())
     }
 
-    pub async fn finalize_durable<F, Merge, Merged>(
+    pub async fn rollback_durable<F, C, R>(
         &self,
         store: &storage::Store<F>,
-        cutoff: TxnId,
-        mut merge: Merge,
-        release: impl FnOnce() -> TCResult<()>,
+        semaphore: &Semaphore<TxnId, C, R>,
+        id: &TxnId,
     ) -> TCResult<()>
     where
         F: crate::CollectionFile,
+        D: NativeDelta<File = F>,
+    {
+        let discarded = {
+            let mut state = self.write_state();
+            state.check_readable(*id)?;
+            if state.committed.contains_key(id) {
+                return Err(txn_lock::Error::Conflict.into());
+            }
+
+            state.pending.remove(id)
+        };
+
+        semaphore.finalize(id, false)?;
+        if let Some(delta) = discarded {
+            let allocation = delta.allocation().id().clone();
+            drop(delta);
+            store.discard(&allocation).await?;
+        }
+
+        Ok(())
+    }
+
+    pub async fn finalize_durable<F, C, R, Merge, Merged>(
+        &self,
+        store: &storage::Store<F>,
+        semaphore: &Semaphore<TxnId, C, R>,
+        cutoff: TxnId,
+        mut merge: Merge,
+    ) -> TCResult<()>
+    where
+        F: crate::CollectionFile,
+        D: NativeDelta<File = F>,
         Merge: FnMut(Arc<D>, Arc<D>, bool) -> Merged,
-        Merged: Future<Output = TCResult<(Arc<D>, Option<(Arc<storage::Allocation<F>>, u64)>)>>,
+        Merged: Future<Output = TCResult<(Arc<D>, Option<u64>)>>,
     {
         let (mut runs, committed) = {
             let state = self.read_state();
@@ -274,7 +326,7 @@ impl<D> Versions<D> {
                     .committed
                     .range(..=cutoff)
                     .filter_map(|(id, delta)| delta.as_ref().map(|delta| (*id, delta.clone())))
-                    .collect::<BTreeMap<_, _>>(),
+                    .collect::<Vec<_>>(),
             )
         };
 
@@ -316,11 +368,12 @@ impl<D> Versions<D> {
                 }
 
                 // Without a fresh allocation, the callback returns the newer run's delta.
-                let Some((allocation, units)) = fresh else {
+                let Some(units) = fresh else {
                     runs.push((newer, output));
                     continue;
                 };
 
+                let allocation = output.allocation();
                 if temporary.remove(&newer.version.id).is_some() {
                     store.discard(&newer.version.id).await?;
                 }
@@ -338,9 +391,8 @@ impl<D> Versions<D> {
                         output,
                     ));
                 } else {
-                    drop(output);
                     let id = allocation.id().clone();
-                    drop(allocation);
+                    drop(output);
                     store.discard(&id).await?;
                 }
             }
@@ -379,7 +431,7 @@ impl<D> Versions<D> {
 
         // Native handles release outside the bookkeeping guard, before reclamation.
         drop(discarded);
-        release()?;
+        semaphore.finalize(&cutoff, true)?;
         store.reclaim().await?;
         publication.complete = true;
         Ok(())
@@ -414,16 +466,51 @@ impl<D> Versions<D> {
         self.read_state().check_writable(id)
     }
 
-    /// Reserve a collection mutation against the same state observed by
-    /// commit publication. The reservation callback must be synchronous and nonblocking.
-    pub(crate) fn reserve_ordered_write<P>(
+    /// Check eligibility before waiting and revalidate when capturing visibility.
+    pub(crate) async fn read_snapshot<C, R>(
         &self,
+        semaphore: &Semaphore<TxnId, C, R>,
         id: TxnId,
-        reserve: impl FnOnce() -> Result<P, txn_lock::Error>,
-    ) -> TCResult<P> {
+        range: R,
+    ) -> TCResult<(PermitRead<R>, Vec<Arc<D>>)>
+    where
+        C: Collate + Clone + Send + Sync,
+        R: OverlapsRange<R, C> + fmt::Debug + Send + Sync,
+    {
+        self.check_readable(id)?;
+        let permit = semaphore.read(id, range).await?;
+        Ok((permit, self.visible_snapshot(id)?))
+    }
+
+    pub(crate) fn try_read_snapshot<C, R>(
+        &self,
+        semaphore: &Semaphore<TxnId, C, R>,
+        id: TxnId,
+        range: R,
+    ) -> TCResult<(PermitRead<R>, Vec<Arc<D>>)>
+    where
+        C: Collate + Clone + Send + Sync,
+        R: OverlapsRange<R, C> + fmt::Debug + Send + Sync,
+    {
+        self.check_readable(id)?;
+        let permit = semaphore.try_read(id, range)?;
+        Ok((permit, self.visible_snapshot(id)?))
+    }
+
+    /// Reserve a mutation under the same bookkeeping lock used by publication.
+    pub(crate) fn try_write<C, R>(
+        &self,
+        semaphore: &Semaphore<TxnId, C, R>,
+        id: TxnId,
+        range: R,
+    ) -> TCResult<PermitWrite<R>>
+    where
+        C: Collate + Clone + Send + Sync,
+        R: OverlapsRange<R, C> + fmt::Debug + Send + Sync,
+    {
         let state = self.read_state();
         state.check_ordered_write(id)?;
-        Ok(reserve()?)
+        Ok(semaphore.try_write(id, range)?)
     }
 
     /// Check ordered admission before preparing an unpublished assignment.
@@ -612,47 +699,6 @@ impl<D> Versions<D> {
 
         // A losing construction is released after the bookkeeping guard.
         Ok(pending)
-    }
-
-    fn commit(&self, txn_id: TxnId, release: impl FnOnce() -> TCResult<()>) -> TCResult<()> {
-        // Callers have sealed mutations. Moving the handle publishes visibility
-        // without changing payloads, so retained result snapshots remain valid.
-        {
-            let mut state = self.write_state();
-            if state.finalized.is_some_and(|cutoff| txn_id <= cutoff) {
-                return Err(txn_lock::Error::Outdated.into());
-            }
-
-            if !state.committed.contains_key(&txn_id) {
-                let delta = state.pending.remove(&txn_id);
-                state.committed.insert(txn_id, delta);
-            }
-        }
-
-        // The durable receipt precedes this visibility switch. Release reservations
-        // only after the decision is visible, with no bookkeeping guard held.
-        release()
-    }
-
-    pub fn rollback(
-        &self,
-        txn_id: TxnId,
-        release: impl FnOnce() -> TCResult<()>,
-    ) -> TCResult<Option<Arc<D>>> {
-        // Callers have stopped operations and released this transaction's streams.
-        // Reject an already committed decision rather than reversing visibility.
-        let discarded = {
-            let mut state = self.write_state();
-            state.check_readable(txn_id)?;
-            if state.committed.contains_key(&txn_id) {
-                return Err(txn_lock::Error::Conflict.into());
-            }
-
-            state.pending.remove(&txn_id)
-        };
-
-        release()?;
-        Ok(discarded)
     }
 }
 

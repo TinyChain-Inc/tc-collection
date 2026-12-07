@@ -1,30 +1,24 @@
-//! Opt-in measurements over the production collection implementation.
+//! Opt-in measurements of collection persistence.
 use std::time::{Duration, Instant};
 
 use futures::{StreamExt, TryStreamExt};
-use tc_collection::btree::{BTreeColumnSchema, StorageConfig};
-use tc_collection::collection::CollectionSchema;
-use tc_collection::table::{Column, Table, TableSchema};
-use tc_collection::tensor::{Tensor, TensorSchema};
-use tc_collection::{Collection, CopyFrom, PersistentFile, StorageContext};
 use tc_ir::{Transact, Transaction};
 use tc_value::{NumberType, ValueType};
 
-#[path = "common/storage.rs"]
-mod storage;
+use crate::btree::{BTreeColumnSchema, StorageConfig};
+use crate::collection::CollectionSchema;
+use crate::table::{Column, Table, TableSchema};
+use crate::tensor::TensorSchema;
+use crate::test::{TempRoot, TestTxn};
+use crate::{Collection, CopyFrom, PersistentFile, StorageContext};
 
-use storage::TestTxn;
-
-#[path = "benchmark/simplify.rs"]
+#[path = "simplify.rs"]
 mod simplify;
 
 // Generous residency for comparing overlay and delegation costs. This target is
 // deliberately larger than the Tensor pressure baseline, not a proven no-eviction
 // threshold; confirm residency from measurements for the workload being compared.
 const RESIDENT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-
-// Independent admission ceiling for explicit Tensor buffers, not cache storage.
-const MATERIALIZED_TENSOR_BYTES: usize = 64 * 1024 * 1024;
 
 fn record(workload: &str, operation: &str, elapsed: Duration) {
     println!(
@@ -60,7 +54,6 @@ async fn create(txn: &TestTxn, table: bool) -> Collection<TestTxn> {
             vec![BTreeColumnSchema {
                 name: "key".into(),
                 dtype,
-                max_size: None,
             }]
             .try_into()
             .unwrap(),
@@ -130,11 +123,7 @@ async fn count(collection: &Collection<TestTxn>, txn: &TestTxn) -> usize {
 async fn history() {
     for table in [false, true] {
         for versions in [0, 1, 16, 128, 1024, 4096] {
-            let (_root, txn) = TestTxn::owned(
-                storage_id(1),
-                RESIDENT_CACHE_BYTES,
-                MATERIALIZED_TENSOR_BYTES,
-            );
+            let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
             let collection = create(&txn, table).await;
             for key in 0..32 {
@@ -194,7 +183,7 @@ async fn history() {
                         .rows(
                             reader.id(),
                             Default::default(),
-                            vec!["value".parse().unwrap()],
+                            &["value".parse().unwrap()],
                             false,
                         )
                         .await
@@ -220,19 +209,26 @@ async fn history() {
 
                 record(&workload, "secondary_scan", start.elapsed());
             }
+
+            if versions >= 2 {
+                let cutoff = txn.at(versions / 2 + 1).id();
+                let start = Instant::now();
+                collection.finalize(&cutoff).await.unwrap();
+                record(&workload, "partial_finalize", start.elapsed());
+                assert_eq!(
+                    count(&collection, &reader).await,
+                    usize::from(versions) + 32
+                );
+            }
         }
     }
 }
 
 async fn load() {
     for table in [false, true] {
-        let (_work, txn) = TestTxn::owned(
-            storage_id(1),
-            RESIDENT_CACHE_BYTES,
-            MATERIALIZED_TENSOR_BYTES,
-        );
+        let (_work, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
-        let root = storage::TempRoot::new("cold-data");
+        let root = TempRoot::new("cold-data");
         let (schema, released) = {
             let cache = freqfs::Cache::<PersistentFile>::new(
                 RESIDENT_CACHE_BYTES,
@@ -287,11 +283,7 @@ async fn load() {
 async fn slow_reader() {
     for table in [false, true] {
         for partial in [false, true] {
-            let (_root, txn) = TestTxn::owned(
-                storage_id(1),
-                RESIDENT_CACHE_BYTES,
-                MATERIALIZED_TENSOR_BYTES,
-            );
+            let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
             let collection = create(&txn, table).await;
             for key in 0..32 {
@@ -369,11 +361,7 @@ fn storage_id(n: u16) -> tc_ir::TxnId {
 
 async fn capture() {
     for table in [false, true] {
-        let (_root, txn) = TestTxn::owned(
-            storage_id(1),
-            RESIDENT_CACHE_BYTES,
-            MATERIALIZED_TENSOR_BYTES,
-        );
+        let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
         let collection = create(&txn, table).await;
         for key in 0..4096 {
@@ -389,11 +377,7 @@ async fn capture() {
     for sparse in [false, true] {
         for exponent in [14, 18, 22] {
             let size = 1_u64 << exponent;
-            let (_root, txn) = TestTxn::owned(
-                storage_id(1),
-                RESIDENT_CACHE_BYTES,
-                MATERIALIZED_TENSOR_BYTES,
-            );
+            let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
             let schema = TensorSchema::new(
                 NumberType::Float(number_general::FloatType::F64),
@@ -402,7 +386,7 @@ async fn capture() {
             )
             .unwrap();
 
-            let tensor = Tensor::<TestTxn>::create(
+            let tensor = crate::tensor::fixture::create::<TestTxn>(
                 txn.subcontext_unique().context().await.unwrap(),
                 schema,
                 fensor::MAX_BLOCK_CAPACITY,

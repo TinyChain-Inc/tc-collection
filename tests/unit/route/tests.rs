@@ -155,7 +155,6 @@ async fn btree_view() -> (Arc<TempRoot>, BTree<TestTxn>) {
     let columns = vec![BTreeColumnSchema {
         name: "id".to_string(),
         dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-        max_size: None,
     }];
 
     let schema = crate::btree::BTreeSchema::try_from(columns.clone()).unwrap();
@@ -197,7 +196,6 @@ async fn native_materialization_and_cold_hash_preserve_schema_and_contents() {
                     vec![BTreeColumnSchema {
                         name: "id".into(),
                         dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-                        max_size: None,
                     }]
                     .try_into()
                     .unwrap(),
@@ -288,7 +286,7 @@ async fn tensor_cast_requires_a_canonical_dtype_reference() {
     use tc_value::{NumberType, number_type_path};
 
     let txn = TestTxn::fresh(1);
-    let tensor = Tensor::dense_f64(&txn, vec![2], vec![1.0, 2.0])
+    let tensor = crate::tensor::fixture::dense::<_, f64>(&txn, vec![2], vec![1.0, 2.0])
         .await
         .unwrap();
     let dtype = NumberType::UInt(number_general::UIntType::U64);
@@ -311,7 +309,7 @@ async fn tensor_cast_requires_a_canonical_dtype_reference() {
 #[tokio::test]
 async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
     let txn = TestTxn::fresh(1);
-    let tensor = Tensor::dense_f64(&txn, vec![2], vec![1.0, 2.0])
+    let tensor = crate::tensor::fixture::dense::<_, f64>(&txn, vec![2], vec![1.0, 2.0])
         .await
         .expect("tensor");
 
@@ -627,7 +625,6 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
 
         let view = Collection::BTree(Box::new(view));
         assert!(!view.is_persistent());
-        assert!(view.as_btree().is_none());
         assert!(view.commit(txn.id()).await.is_err());
         assert!(view.rollback(&txn.id()).await.is_err());
         assert!(view.finalize(&txn.id()).await.is_err());
@@ -646,7 +643,11 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
     copied.insert_row(&txn, vec![4_u64.into()]).await.unwrap();
 
     assert_eq!(copied.count(txn.id()).await.unwrap(), 4);
-    assert_eq!(owner.as_btree().unwrap().count(txn.id()).await.unwrap(), 3);
+    let Collection::BTree(owner) = owner else {
+        unreachable!()
+    };
+
+    assert_eq!(owner.count(txn.id()).await.unwrap(), 3);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -700,9 +701,10 @@ async fn tensor_handlers_reject_unused_parameters() {
 
     Box::pin(async {
         let txn = TestTxn::fresh(1);
-        let tensor = Tensor::dense_f64(&txn, vec![2, 2], vec![1., 2., 3., 4.])
-            .await
-            .unwrap();
+        let tensor =
+            crate::tensor::fixture::dense::<_, f64>(&txn, vec![2, 2], vec![1., 2., 3., 4.])
+                .await
+                .unwrap();
 
         let extra = || ("unused".parse().unwrap(), TestState::from(Value::None));
         let scalar = || TestState::from(Value::from(2.));
@@ -729,11 +731,13 @@ async fn tensor_handlers_reject_unused_parameters() {
             cases.push((name, [extra()].into_iter().collect()));
         }
 
-        #[cfg(feature = "complex")]
         for name in [
             "conj", "re", "im", "angle", "mh", "fft", "ifft", "fft2", "ifft2",
         ] {
+            #[cfg(feature = "complex")]
             cases.push((name, [extra()].into_iter().collect()));
+            #[cfg(not(feature = "complex"))]
+            assert!(Route::<TestState>::route(&tensor, &[segment(name)]).is_none());
         }
 
         for name in ["sum", "product", "min", "max", "mean", "norm", "std"] {
@@ -936,7 +940,6 @@ async fn restoration_uses_one_semantic_schema_rule() {
         let columns = vec![BTreeColumnSchema {
             name: "id".into(),
             dtype: ValueType::Number(NumberType::Number),
-            max_size: None,
         }];
 
         let schema = BTreeSchema::try_from(columns.clone()).unwrap();
@@ -953,10 +956,6 @@ async fn restoration_uses_one_semantic_schema_rule() {
             },
             BTreeColumnSchema {
                 dtype: ValueType::String,
-                ..columns[0].clone()
-            },
-            BTreeColumnSchema {
-                max_size: Some(64_u64.into()),
                 ..columns[0].clone()
             },
         ];
@@ -1136,10 +1135,13 @@ async fn restoration_uses_one_semantic_schema_rule() {
         for target_axis in [None, Some(0), Some(1)] {
             let dtype = NumberType::Float(number_general::FloatType::F64);
             let schema = TensorSchema::new(dtype, vec![2, 3].into(), target_axis).unwrap();
-            let target =
-                Tensor::create(txn.subcontext_unique().context().await.unwrap(), schema, 2)
-                    .await
-                    .unwrap();
+            let target = crate::tensor::fixture::create(
+                txn.subcontext_unique().context().await.unwrap(),
+                schema,
+                2,
+            )
+            .await
+            .unwrap();
 
             for source_axis in [None, Some(0), Some(1)] {
                 if source_axis.is_some() == target_axis.is_some() {
@@ -1147,10 +1149,13 @@ async fn restoration_uses_one_semantic_schema_rule() {
                 }
 
                 let schema = TensorSchema::new(dtype, vec![2, 3].into(), source_axis).unwrap();
-                let source =
-                    Tensor::create(txn.subcontext_unique().context().await.unwrap(), schema, 3)
-                        .await
-                        .unwrap();
+                let source = crate::tensor::fixture::create(
+                    txn.subcontext_unique().context().await.unwrap(),
+                    schema,
+                    3,
+                )
+                .await
+                .unwrap();
 
                 let context = txn.context().await.unwrap();
                 let held = context.write().await;
@@ -1175,10 +1180,13 @@ async fn restoration_uses_one_semantic_schema_rule() {
             }
 
             let schema = TensorSchema::new(dtype, vec![2, 3].into(), target_axis).unwrap();
-            let source =
-                Tensor::create(txn.subcontext_unique().context().await.unwrap(), schema, 3)
-                    .await
-                    .unwrap();
+            let source = crate::tensor::fixture::create(
+                txn.subcontext_unique().context().await.unwrap(),
+                schema,
+                3,
+            )
+            .await
+            .unwrap();
 
             source
                 .write_value(&later, &[1, 2], 9.0.into())
@@ -1236,7 +1244,6 @@ async fn concrete_views_preserve_error_policy_and_release_sources() {
                     vec![BTreeColumnSchema {
                         name: "id".into(),
                         dtype,
-                        max_size: None,
                     }]
                     .try_into()
                     .unwrap(),
@@ -1445,6 +1452,7 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
     use crate::btree::StorageConfig;
     use crate::collection::CollectionSchema;
     use crate::table::{Column, Table, TableSchema};
+    use crate::tensor::TensorSchema;
     use crate::test::tx;
 
     Box::pin(async {
@@ -1465,12 +1473,15 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
                 vec![BTreeColumnSchema {
                     name: "id".into(),
                     dtype: tc_value::ValueType::String,
-                    max_size: None,
                 }]
                 .try_into()
                 .unwrap(),
             ),
             CollectionSchema::Table(table_schema.clone()),
+            CollectionSchema::Tensor(
+                TensorSchema::new(number_general::UIntType::U64.into(), vec![1].into(), None)
+                    .unwrap(),
+            ),
         ] {
             let owner = Collection::<TestTxn>::create(
                 txn.subcontext_unique().context().await.unwrap(),
@@ -1479,23 +1490,50 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
             .await
             .unwrap();
 
+            let write = async |id, key: u64| {
+                let writer = txn.with_id(id);
+                match &owner {
+                    Collection::BTree(tree) => {
+                        tree.insert_row(&writer, vec![key.to_string().into()]).await
+                    }
+                    Collection::Table(table) => {
+                        table
+                            .insert_row(&writer, vec![key.to_string().into()], Vec::new())
+                            .await
+                    }
+                    Collection::Tensor(tensor) => {
+                        tensor.write_value(&writer, &[0], key.into()).await
+                    }
+                }
+                .unwrap();
+            };
+
+            let empty = owner.hash(tx(10)).await.unwrap();
+            write(tx(10), 1).await;
+            let committed = owner.hash(tx(10)).await.unwrap();
+            assert_ne!(committed, empty);
             owner.commit(tx(10)).await.unwrap();
             owner.commit(tx(10)).await.unwrap();
             assert!(owner.rollback(&tx(10)).await.is_err());
-            owner.rollback(&tx(12)).await.unwrap();
             owner.finalize(&tx(11)).await.unwrap();
+            owner.finalize(&tx(11)).await.unwrap();
+            owner.finalize(&tx(10)).await.unwrap();
+            assert!(owner.commit(tx(11)).await.is_err());
+
+            write(tx(12), 2).await;
+            assert_ne!(owner.hash(tx(12)).await.unwrap(), committed);
+            owner.rollback(&tx(12)).await.unwrap();
+            owner.rollback(&tx(12)).await.unwrap();
+            assert_eq!(owner.hash(tx(12)).await.unwrap(), committed);
 
             let view = match &owner {
                 Collection::BTree(tree) => Collection::BTree(Box::new(
                     tree.slice((Bound::Unbounded, Bound::Unbounded), false),
                 )),
                 Collection::Table(table) => Collection::from(table.read_view()),
-                Collection::Tensor(_) => unreachable!(),
+                Collection::Tensor(tensor) => Collection::from(tensor.clone().into_read_only()),
             };
 
-            assert!(owner.commit(tx(10)).await.is_err());
-            owner.rollback(&tx(12)).await.unwrap();
-            owner.finalize(&tx(11)).await.unwrap();
             assert!(view.commit(tx(13)).await.is_err());
             assert!(view.rollback(&tx(13)).await.is_err());
             assert!(view.finalize(&tx(13)).await.is_err());
@@ -1512,16 +1550,9 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
 
         assert!(matches!(local, Table::File(_)));
         let delegated = Collection::from(local.clone());
-        for _ in 0..2 {
-            delegated.commit(tx(10)).await.unwrap();
-            assert!(delegated.rollback(&tx(10)).await.is_err());
-            delegated.rollback(&tx(11)).await.unwrap();
-        }
-
-        for _ in 0..2 {
-            delegated.finalize(&tx(10)).await.unwrap();
-            assert_eq!(local.count(tx(12)).await.unwrap(), 0);
-        }
+        delegated.commit(tx(10)).await.unwrap();
+        delegated.finalize(&tx(10)).await.unwrap();
+        assert_eq!(local.count(tx(12)).await.unwrap(), 0);
     })
     .await;
 }

@@ -1,25 +1,20 @@
-//! Opt-in, production-library measurements. Run through fensor/benchmarks/compare.py
+//! Opt-in Tensor measurements. Run through fensor/benchmarks/compare.py
 //! with `--record-prefix COLLECTION --suite-env COLLECTION_BENCH_SUITE`.
 use std::time::{Duration, Instant};
 
 use futures::{FutureExt, TryStreamExt};
 use number_general::Number;
-use tc_collection::tensor::{AxisRange, Range, Tensor, TensorSchema};
-use tc_collection::{PersistentFile, Restore, StorageContext};
 use tc_ir::{IntoView, Transact, Transaction};
 
-#[path = "common/storage.rs"]
-mod storage;
-#[path = "common/tensor.rs"]
-mod support;
+use crate::tensor::{AxisRange, Range, Tensor, TensorSchema};
+use crate::test::tensor::{self as support, Txn, create, id, values};
+use crate::{PersistentFile, Restore, StorageContext};
 
-use support::{Txn, create, id, values};
-
-#[path = "benchmark/block_reads.rs"]
+#[path = "block_reads.rs"]
 mod block_reads;
-#[path = "benchmark/capacity_policy.rs"]
+#[path = "capacity_policy.rs"]
 mod capacity_policy;
-#[path = "benchmark/layout.rs"]
+#[path = "layout.rs"]
 mod tensor_layout;
 
 async fn setup() -> (std::sync::Arc<support::TempRoot>, Txn) {
@@ -169,10 +164,14 @@ async fn zero_replacements() {
 async fn assignment() {
     for sparse in [false, true] {
         let (_root, txn) = setup().await;
-        let source = Tensor::dense_f64(&txn, vec![32, 32], (0..1024).map(f64::from).collect())
-            .boxed()
-            .await
-            .unwrap();
+        let source = crate::tensor::fixture::dense::<_, f64>(
+            &txn,
+            vec![32, 32],
+            (0..1024).map(f64::from).collect(),
+        )
+        .boxed()
+        .await
+        .unwrap();
 
         let (target, _) = create(&txn, vec![32, 32].into(), sparse, 64).await;
         let workload = format!("assignment/{}", layout(sparse));
@@ -202,7 +201,7 @@ async fn assignment() {
 async fn construction() {
     let (_root, txn) = setup().await;
     let start = Instant::now();
-    let tensor = Tensor::dense_f64(&txn, vec![64, 128], vec![1.; 8192])
+    let tensor = crate::tensor::fixture::dense::<_, f64>(&txn, vec![64, 128], vec![1.; 8192])
         .boxed()
         .await
         .unwrap();
@@ -268,7 +267,7 @@ async fn restoration() {
                 Some(0),
             )
             .unwrap();
-            let source = Tensor::create(
+            let source = crate::tensor::fixture::create(
                 txn.subcontext_unique().context().await.unwrap(),
                 schema.clone(),
                 SOURCE_CAPACITY,
@@ -276,7 +275,7 @@ async fn restoration() {
             .boxed()
             .await
             .unwrap();
-            let target = Tensor::create(
+            let target = crate::tensor::fixture::create(
                 txn.subcontext_unique().context().await.unwrap(),
                 schema,
                 target_capacity,
@@ -418,21 +417,18 @@ async fn reads() {
 }
 
 async fn integrity() {
-    use tc_collection::btree::{BTree, StorageConfig};
-    use tc_collection::table::{Column, PersistentTable, Range, TableSchema};
+    use crate::btree::{BTree, StorageConfig};
+    use crate::table::{Column, PersistentTable, Range, TableSchema};
     use tc_value::{NumberType, Value, ValueType};
 
     for depth in [1, 16] {
         let (_root, txn) = setup().await;
         let tree = BTree::<Txn>::create(
             txn.subcontext_unique().context().await.unwrap(),
-            tc_collection::btree::BTreeSchema::try_from(vec![
-                tc_collection::btree::BTreeColumnSchema {
-                    name: "key".into(),
-                    dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-                    max_size: None,
-                },
-            ])
+            crate::btree::BTreeSchema::try_from(vec![crate::btree::BTreeColumnSchema {
+                name: "key".into(),
+                dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
+            }])
             .unwrap(),
         )
         .await
@@ -486,7 +482,7 @@ async fn integrity() {
                         "btree" => assert_eq!(tree.count(id(40)).await.unwrap(), 256),
                         "table" => {
                             let mut rows = table
-                                .rows(id(40), Range::default(), Vec::new(), false)
+                                .rows(id(40), Range::default(), &[], false)
                                 .await
                                 .unwrap();
 

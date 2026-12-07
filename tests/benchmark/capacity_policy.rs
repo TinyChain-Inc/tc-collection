@@ -7,10 +7,10 @@ use std::time::Instant;
 use fensor::{TensorElement, TensorFileEntry, TensorSource};
 use futures::{FutureExt, TryStreamExt, stream};
 use number_general::Number;
-use tc_collection::tensor::AxisRange;
 use tc_ir::{Transact, Transaction};
 
 use super::{PersistentFile, StorageContext, Tensor, TensorSchema, Txn, id, record, setup};
+use crate::tensor::AxisRange;
 
 async fn scan<T: Copy + Into<Number>>(tensor: &Tensor<Txn>, expected: &[T], version: u16) {
     let mut values = tensor.elements(id(version)).await.unwrap();
@@ -72,10 +72,15 @@ where
                         }),
                 );
 
+                let store = crate::persistence::storage::Store::create(dir.clone())
+                    .await
+                    .unwrap();
                 let native = fensor::Tensor::<PersistentFile, T>::from_sparse_elements(
-                    dir.clone(),
+                    store.base().clone(),
                     fensor::TensorSchema::new(schema.dtype(), shape.as_slice().into()).unwrap(),
-                    schema.layout(),
+                    fensor::Layout::Sparse {
+                        axis: (axis + 1 < shape.len()).then_some(axis),
+                    },
                     capacity,
                     entries,
                 )
@@ -85,8 +90,9 @@ where
 
                 let geometry = native.storage_geometry().clone();
                 assert_eq!(geometry.block_capacity(), capacity);
-                native.sync_all().await.unwrap();
-                drop(native);
+                crate::tensor::fixture::publish_native::<Txn, T>(native, store)
+                    .await
+                    .unwrap();
 
                 let canonical_nonzero = expected.iter().filter(|&&v| v != T::from(0)).count();
                 let occupied_blocks = expected

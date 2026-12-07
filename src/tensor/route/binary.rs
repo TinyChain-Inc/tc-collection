@@ -6,7 +6,7 @@ use crate::{CollectionState, StorageContext};
 
 macro_rules! binary_handler {
     ($($handler:ident => $method:ident, $scalar:ident);* $(;)?) => {
-        $(pub(super) struct $handler<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
+        $(struct $handler<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 
         impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
             for $handler<'a, Txn>
@@ -33,24 +33,7 @@ macro_rules! binary_handler {
     };
 }
 
-binary_handler! {
-    Add => add, add_scalar;
-    Sub => sub, sub_scalar;
-    Mul => mul, mul_scalar;
-    Div => div, div_scalar;
-    Pow => pow, pow_scalar;
-    Rem => rem, rem_scalar;
-    Log => log, log_scalar;
-    Eq => eq, eq_scalar;
-    Ne => ne, ne_scalar;
-    Gt => gt, gt_scalar;
-    Ge => ge, ge_scalar;
-    Lt => lt, lt_scalar;
-    Le => le, le_scalar;
-    And => and, and_scalar;
-    Or => or, or_scalar;
-    Xor => xor, xor_scalar;
-}
+pub(super) use binary_handler;
 
 pub(super) struct Cond<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
 

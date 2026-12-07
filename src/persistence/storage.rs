@@ -1,7 +1,7 @@
 //! Native version publication. Payload traversal stays with each collection.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Bound::{Excluded, Unbounded};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use destream::{de, en};
 use freqfs::{DirLock, FileLock};
@@ -12,13 +12,9 @@ use tc_ir::{Id, TxnId};
 use crate::CollectionFile;
 
 const BASE: &str = "base";
-
 const VERSIONS: &str = "versions";
-
 const COMMITS: &str = "commits";
-
 const ROOT: &str = "collection";
-
 const FORMAT: u8 = 1;
 
 /// Opaque native publication metadata, delegated by the caller's file codec.
@@ -27,7 +23,6 @@ pub struct CollectionMetadata(Record);
 
 #[derive(Clone, Debug)]
 enum Record {
-    Creating,
     Root(Option<TxnId>, Vec<Run>),
     Commit(TxnId, Version),
 }
@@ -47,7 +42,6 @@ pub(super) struct Run {
 impl GetSize for CollectionMetadata {
     fn get_heap_size(&self) -> usize {
         match &self.0 {
-            Record::Creating => 0,
             Record::Root(_, runs) => {
                 runs.capacity() * std::mem::size_of::<Run>()
                     + runs
@@ -64,7 +58,6 @@ impl<'en> en::ToStream<'en> for CollectionMetadata {
     fn to_stream<E: en::Encoder<'en>>(&'en self, encoder: E) -> Result<E::Ok, E::Error> {
         use en::IntoStream;
         match &self.0 {
-            Record::Creating => (FORMAT, 2u8).into_stream(encoder),
             Record::Root(cutoff, runs) => (
                 FORMAT,
                 0u8,
@@ -136,7 +129,6 @@ impl de::FromStream for CollectionMetadata {
                 decoder.finish_child(&mut fields).await?;
                 Record::Commit(id, Version { id: version, units })
             }
-            2 => Record::Creating,
             _ => return Err(de::Error::custom("invalid collection metadata format")),
         };
 
@@ -173,7 +165,7 @@ pub(crate) struct Store<F> {
     base: DirLock<F>,
     versions: DirLock<F>,
     commits: DirLock<F>,
-    manifest: FileLock<F>,
+    manifest: OnceLock<FileLock<F>>,
     leases: Mutex<BTreeMap<Id, Weak<Allocation<F>>>>,
 }
 
@@ -187,7 +179,7 @@ impl<F: CollectionFile> Store<F> {
     }
 
     pub async fn create(root: DirLock<F>) -> TCResult<Arc<Self>> {
-        let (base, versions, commits, manifest) = {
+        let (base, versions, commits) = {
             let mut dir = root.write().await;
             if !dir.is_empty() {
                 return Err(TCError::bad_request(
@@ -198,11 +190,7 @@ impl<F: CollectionFile> Store<F> {
             let base = dir.create_dir(BASE.into())?;
             let versions = dir.create_dir(VERSIONS.into())?;
             let commits = dir.create_dir(COMMITS.into())?;
-            let manifest = dir
-                .create_file(ROOT.into(), F::from(CollectionMetadata(Record::Creating)))
-                .await?;
-
-            (base, versions, commits, manifest)
+            (base, versions, commits)
         };
 
         Ok(Arc::new(Self {
@@ -210,7 +198,7 @@ impl<F: CollectionFile> Store<F> {
             base,
             versions,
             commits,
-            manifest,
+            manifest: OnceLock::new(),
             leases: Mutex::new(BTreeMap::new()),
         }))
     }
@@ -239,7 +227,7 @@ impl<F: CollectionFile> Store<F> {
             base,
             versions,
             commits,
-            manifest,
+            manifest: OnceLock::from(manifest),
             leases: Mutex::new(BTreeMap::new()),
         });
 
@@ -248,15 +236,29 @@ impl<F: CollectionFile> Store<F> {
     }
 
     pub async fn initialize(&self) -> TCResult<()> {
+        // The descriptor is the first durable evidence that the native base is complete.
         self.root.sync_all().await?;
-        self.publish(None, Vec::new()).await
+        let descriptor = CollectionMetadata(Record::Root(None, Vec::new()));
+        let manifest = self
+            .root
+            .write()
+            .await
+            .create_file(ROOT.into(), descriptor.clone())
+            .await?;
+
+        manifest.replace_all(F::from(descriptor)).await?;
+        self.manifest
+            .set(manifest)
+            .map_err(|_| freqfs::IntegrityError::invalid_data("collection already initialized"))?;
+
+        Ok(())
     }
 
     pub async fn allocate(&self) -> TCResult<Arc<Allocation<F>>> {
         let mut versions = self.versions.write().await;
         let (id, dir) = versions.create_dir_unique()?;
         let allocation = Arc::new(Allocation {
-            id: id.to_string().parse().expect("UUID is an Id"),
+            id: Id::from(id),
             dir,
         });
 
@@ -269,10 +271,8 @@ impl<F: CollectionFile> Store<F> {
     }
 
     pub(super) async fn open(&self, version: &Version) -> TCResult<Arc<Allocation<F>>> {
-        let dir = self
-            .versions
-            .read()
-            .await
+        let versions = self.versions.read().await;
+        let dir = versions
             .get_dir(version.id.as_str())
             .cloned()
             .ok_or_else(|| missing("version"))?;
@@ -287,11 +287,18 @@ impl<F: CollectionFile> Store<F> {
             .expect("collection leases poisoned")
             .insert(allocation.id.clone(), Arc::downgrade(&allocation));
 
+        drop(versions);
         Ok(allocation)
     }
 
+    fn manifest(&self) -> TCResult<&FileLock<F>> {
+        self.manifest
+            .get()
+            .ok_or_else(|| missing("root descriptor"))
+    }
+
     pub(super) async fn frontier(&self) -> TCResult<(Option<TxnId>, Vec<Run>)> {
-        match &self.manifest.read::<CollectionMetadata>().await?.0 {
+        match &self.manifest()?.read::<CollectionMetadata>().await?.0 {
             Record::Root(cutoff, runs) => Ok((*cutoff, runs.clone())),
             _ => Err(missing("root descriptor")),
         }
@@ -356,7 +363,12 @@ impl<F: CollectionFile> Store<F> {
         }
     }
 
-    pub async fn commit(&self, id: TxnId, allocation: &Allocation<F>, units: u64) -> TCResult<()> {
+    pub(super) async fn write_receipt(
+        &self,
+        id: TxnId,
+        allocation: &Allocation<F>,
+        units: u64,
+    ) -> TCResult<()> {
         allocation.dir.sync_all().await?;
         let metadata = CollectionMetadata(Record::Commit(
             id,
@@ -379,7 +391,7 @@ impl<F: CollectionFile> Store<F> {
     }
 
     pub(super) async fn publish(&self, cutoff: Option<TxnId>, runs: Vec<Run>) -> TCResult<()> {
-        self.manifest
+        self.manifest()?
             .replace_all(F::from(CollectionMetadata(Record::Root(cutoff, runs))))
             .await?;
 

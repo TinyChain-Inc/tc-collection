@@ -27,17 +27,19 @@ use futures::{StreamExt, TryStreamExt};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Transact, TxnId};
 
-use crate::persistence::Versions;
+use super::TensorAccess;
 use crate::persistence::storage::{Allocation, Store};
+use crate::persistence::{NativeDelta, Versions};
 use crate::stream::{GuardedStream, Overlay};
 use crate::{CollectionFile, StorageContext};
 
-pub(super) type BlockRange = std::ops::Range<u64>;
+type BlockRange = std::ops::Range<u64>;
 type ReadPermit = txn_lock::semaphore::PermitRead<BlockRange>;
 type Zeros<F> = BTreeLock<ZeroSchema, Collator<u64>, F>;
 
 const ZERO_BATCH_SIZE: usize = 4096;
 
+// A zero override is one block ID in the owner's immutable geometry.
 #[derive(Debug, Eq, PartialEq)]
 struct ZeroSchema(u64);
 
@@ -95,7 +97,7 @@ fn native_error(error: fensor::Error) -> io::Error {
 }
 
 /// All payloads are owned by this native allocation; no delta points into another version.
-pub(super) struct Delta<F: CollectionFile, T: TensorElement> {
+struct Delta<F: CollectionFile, T: TensorElement> {
     storage: Arc<Allocation<F>>,
     payload: fensor::SparseBlocks<F, T>,
     // A whole replacement covers every block. A patch records explicit zeros here.
@@ -146,17 +148,6 @@ impl<F: CollectionFile + TensorFileEntry<T>, T: TensorElement> Delta<F, T> {
 
         let units = delta.units().await?;
         Ok((delta, units))
-    }
-
-    async fn units(&self) -> io::Result<u64> {
-        if self.is_whole() {
-            return Ok(self.payload.geometry().block_count());
-        }
-
-        // The two streams contain distinct IDs bounded by the block count.
-        self.replacement_ids()
-            .try_fold(0, |count, _| async move { Ok(count + 1) })
-            .await
     }
 
     async fn create(
@@ -326,7 +317,7 @@ impl<F: CollectionFile + TensorFileEntry<T>, T: TensorElement> Delta<F, T> {
     }
 
     /// Apply one bounded batch to the unpublished patch, preserving earlier batches.
-    pub(super) async fn apply_updates(
+    async fn apply_updates(
         &self,
         base: Option<&Snapshot<F, T>>,
         updates: fensor::BlockUpdates<T>,
@@ -812,7 +803,7 @@ where
     store: Arc<Store<Txn::File>>,
     versions: Versions<Delta<Txn::File, T>>,
     semaphore: txn_lock::semaphore::Semaphore<TxnId, Collator<u64>, BlockRange>,
-    txn: PhantomData<fn() -> Txn>,
+    txn: PhantomData<Txn>,
 }
 
 impl<Txn: StorageContext, T: TensorElement> TensorGeometry for TensorBase<Txn, T>
@@ -847,13 +838,12 @@ impl<Txn: StorageContext, T: TensorElement> TensorBase<Txn, T>
 where
     Txn::File: TensorFileEntry<T>,
 {
-    pub(super) fn try_acquire_write_permit(
+    fn try_acquire_write_permit(
         &self,
         id: TxnId,
         range: BlockRange,
     ) -> TCResult<txn_lock::semaphore::PermitWrite<BlockRange>> {
-        self.versions
-            .reserve_ordered_write(id, || self.semaphore.try_write(id, range))
+        self.versions.try_write(&self.semaphore, id, range)
     }
 
     pub(super) async fn from_native(
@@ -913,24 +903,25 @@ where
         Arc::ptr_eq(&self.canonical, &other.canonical)
     }
 
-    pub(super) fn snapshot(
+    fn snapshot(&self, id: TxnId) -> TCResult<Snapshot<Txn::File, T>> {
+        Ok(self.snapshot_from_visible(self.versions.visible_snapshot(id)?, None))
+    }
+
+    fn snapshot_from_visible(
         &self,
-        id: TxnId,
+        mut visible: Vec<Arc<Delta<Txn::File, T>>>,
         permit: Option<ReadPermit>,
-    ) -> TCResult<Snapshot<Txn::File, T>> {
-        // Retain native/delta handles, not copied payloads. Read snapshots own a
-        // range permit; a writer already holding its reservation passes None.
+    ) -> Snapshot<Txn::File, T> {
         // The snapshot pins immutable layers independently of later compaction.
-        let mut visible = self.versions.visible_snapshot(id)?;
         if let Some(base) = visible.iter().rposition(|delta| delta.is_whole()) {
             visible.drain(..base);
         }
 
-        Ok(Snapshot {
+        Snapshot {
             canonical: self.canonical.clone(),
             deltas: visible.into(),
             _permit: permit.map(Arc::new),
-        })
+        }
     }
 
     pub(super) async fn read_snapshot(
@@ -938,9 +929,11 @@ where
         id: TxnId,
         range: BlockRange,
     ) -> TCResult<Snapshot<Txn::File, T>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.read(id, range).await?;
-        self.snapshot(id, Some(permit))
+        let (permit, visible) = self
+            .versions
+            .read_snapshot(&self.semaphore, id, range)
+            .await?;
+        Ok(self.snapshot_from_visible(visible, Some(permit)))
     }
 
     pub(super) fn try_snapshot(
@@ -948,9 +941,10 @@ where
         id: TxnId,
         range: BlockRange,
     ) -> TCResult<Snapshot<Txn::File, T>> {
-        self.versions.check_readable(id)?;
-        let permit = self.semaphore.try_read(id, range)?;
-        self.snapshot(id, Some(permit))
+        let (permit, visible) = self
+            .versions
+            .try_read_snapshot(&self.semaphore, id, range)?;
+        Ok(self.snapshot_from_visible(visible, Some(permit)))
     }
 
     async fn pending(&self, txn: &Txn) -> TCResult<Arc<Delta<Txn::File, T>>> {
@@ -979,7 +973,7 @@ where
         // A point mutation replaces a whole logical block. Read our own pending
         // changes as well as committed history, preserving neighboring values;
         // the block write reservation covers this entire read/modify/write.
-        let snapshot = self.snapshot(txn.id(), None)?;
+        let snapshot = self.snapshot(txn.id())?;
         let mut values = snapshot.read_logical_block(block).await?;
         values[offset] = value;
         pending.write(block, Some(values)).await?;
@@ -994,7 +988,111 @@ where
         self.versions.replace_pending(txn.id(), staged, |_| Ok(()))
     }
 
-    pub(super) async fn stage_full_blocks(
+    pub(super) async fn assign(
+        &self,
+        txn: &Txn,
+        selection: Option<fensor::Range>,
+        source: TensorAccess<Txn, T>,
+    ) -> TCResult<()> {
+        let selection = self.geometry().write_selection(selection)?;
+        if selection.size() == 0 || selection.shape() != source.shape() {
+            return Err(TCError::bad_request(
+                "Tensor assignment requires a nonempty selection and matching shapes",
+            ));
+        }
+
+        let complete = selection.is_full();
+        // Read a consistent target while building an unpublished replacement.
+        // Consuming the source lets an aliased computed value release its leases
+        // before publication. Another retained alias still produces a conflict.
+        let range = selection.block_range();
+        let read_range = match source.reservation()? {
+            Some((base, other)) if self.same(base) => {
+                range.start.min(other.start)..range.end.max(other.end)
+            }
+            _ => range.clone(),
+        };
+
+        let base = self.try_snapshot(txn.id(), read_range)?;
+        let stamp = self.pending_stamp(txn.id())?;
+        let geometry = self.geometry();
+        let sparse = geometry.sparse_axis().is_some();
+        let staged = if complete
+            && let Some(owner) = source.as_base()
+            && sparse == owner.geometry().sparse_axis().is_some()
+        {
+            let other;
+            let snapshot = if self.same(owner) {
+                &base
+            } else {
+                other = owner.try_snapshot(txn.id(), 0..owner.geometry().block_count())?;
+                &other
+            };
+
+            self.stage_full_blocks(txn, geometry.read_blocks(snapshot)?)
+                .await?
+        } else {
+            let expression = source.try_expression_with(txn.id(), [(self, &base)])?;
+            drop(source);
+
+            if complete && sparse && matches!(expression.layout(), fensor::Layout::Sparse { .. }) {
+                let blocks = geometry.pack_sparse_blocks(expression.into_sparse_elements()?)?;
+                self.stage_full_blocks(txn, blocks).await?
+            } else {
+                let staged = self.stage(txn, complete).await?;
+                let mut blocks = selection.updates_from(expression)?;
+                while let Some(updates) = blocks.try_next().await? {
+                    staged
+                        .apply_updates((!complete).then_some(&base), updates)
+                        .await?;
+                }
+
+                staged
+            }
+        };
+
+        drop(base);
+        let _write = self.try_acquire_write_permit(txn.id(), range)?;
+
+        // The semaphore has no atomic upgrade. Detect any same-transaction
+        // mutation during the read-to-write gap before publishing the buffer.
+        self.publish_if_unchanged(txn, staged, stamp).await
+    }
+
+    pub(super) async fn fill_range(
+        &self,
+        txn: &Txn,
+        range: fensor::Range,
+        value: T,
+    ) -> TCResult<()> {
+        let selection = self.geometry().write_selection(Some(range))?;
+        if selection.size() == 0 {
+            return Err(TCError::bad_request(
+                "Tensor fill requires a nonempty selection",
+            ));
+        }
+
+        if selection.is_full() {
+            return self.fill(txn, value).await;
+        }
+
+        let _permit = self.try_acquire_write_permit(txn.id(), selection.block_range())?;
+
+        let snapshot = self.snapshot(txn.id())?;
+        let staged = self.stage(txn, false).await?;
+        let size = selection.size();
+        let mut start = 0;
+        while start < size {
+            let len = (size - start).min(fensor::MAX_BATCH_ELEMENTS as u64) as usize;
+            let updates = selection.plan_updates(start, vec![value; len])?;
+            staged.apply_updates(Some(&snapshot), updates).await?;
+            start += len as u64;
+        }
+
+        self.publish(txn, staged, |_| Ok(())).await
+    }
+
+    async fn stage_full_blocks(
         &self,
         txn: &Txn,
         blocks: impl futures::Stream<Item = fensor::Result<(u64, Vec<T>)>> + Send,
@@ -1009,7 +1107,7 @@ where
         Ok(staged)
     }
 
-    pub(super) async fn stage(&self, txn: &Txn, whole: bool) -> TCResult<Arc<Delta<Txn::File, T>>> {
+    async fn stage(&self, txn: &Txn, whole: bool) -> TCResult<Arc<Delta<Txn::File, T>>> {
         // An unpublished version has independent storage. Its caller retains the
         // operation's reservations and finishes source reads before publication.
         self.versions.check_writable(txn.id())?;
@@ -1017,7 +1115,7 @@ where
     }
 
     /// Merge only staged blocks, preserving concurrent disjoint pending writes.
-    pub(super) async fn publish(
+    async fn publish(
         &self,
         txn: &Txn,
         patch: Arc<Delta<Txn::File, T>>,
@@ -1031,7 +1129,7 @@ where
     }
 
     // Capture the generation that assignment must claim after releasing its read leases.
-    pub(super) fn pending_stamp(&self, id: TxnId) -> TCResult<Option<(Arc<AtomicU64>, u64)>> {
+    fn pending_stamp(&self, id: TxnId) -> TCResult<Option<(Arc<AtomicU64>, u64)>> {
         self.versions.inspect_pending_write(id, |pending| {
             pending.map(|delta| {
                 (
@@ -1042,7 +1140,7 @@ where
         })
     }
 
-    pub(super) async fn publish_if_unchanged(
+    async fn publish_if_unchanged(
         &self,
         txn: &Txn,
         delta: Arc<Delta<Txn::File, T>>,
@@ -1086,7 +1184,7 @@ where
         Replayed: std::future::Future<Output = TCResult<()>> + Send,
     {
         self.versions
-            .recover(id, replay, || tc_ir::Transact::commit(self, id))
+            .recover(&self.store, &self.semaphore, id, replay)
             .await
     }
 }
@@ -1121,39 +1219,46 @@ where
     }
 }
 
+impl<F: CollectionFile + TensorFileEntry<T>, T: TensorElement> NativeDelta for Delta<F, T> {
+    type File = F;
+
+    fn allocation(&self) -> &Arc<Allocation<F>> {
+        &self.storage
+    }
+
+    async fn units(&self) -> io::Result<u64> {
+        if self.is_whole() {
+            return Ok(self.payload.geometry().block_count());
+        }
+
+        // The two streams contain distinct IDs bounded by the block count.
+        self.replacement_ids()
+            .try_fold(0, |count, _| async move { Ok(count + 1) })
+            .await
+    }
+}
+
 impl<Txn: StorageContext, T: TensorElement> Transact for TensorBase<Txn, T>
 where
     Txn::File: TensorFileEntry<T>,
 {
     async fn commit(&self, id: TxnId) -> TCResult<()> {
         self.versions
-            .commit_durable(
-                &self.store,
-                id,
-                |delta| async move { Ok((delta.storage.clone(), delta.units().await?)) },
-                || self.semaphore.finalize(&id, false).map_err(Into::into),
-            )
+            .commit_durable(&self.store, &self.semaphore, id)
             .await
     }
 
     async fn rollback(&self, id: &TxnId) -> TCResult<()> {
-        let discarded = self.versions.rollback(*id, || {
-            self.semaphore.finalize(id, false).map_err(Into::into)
-        })?;
-
-        if let Some(delta) = discarded {
-            let allocation = delta.storage.id().clone();
-            drop(delta);
-            self.store.discard(&allocation).await?;
-        }
-
-        Ok(())
+        self.versions
+            .rollback_durable(&self.store, &self.semaphore, id)
+            .await
     }
 
     async fn finalize(&self, id: &TxnId) -> TCResult<()> {
         self.versions
             .finalize_durable(
                 &self.store,
+                &self.semaphore,
                 *id,
                 |older, newer, _complete_prefix| async move {
                     if newer.is_whole() {
@@ -1163,12 +1268,10 @@ where
 
                     let storage = self.store.allocate().await?;
                     let output =
-                        Delta::create(storage.clone(), self.geometry().clone(), older.is_whole())
-                            .await?;
+                        Delta::create(storage, self.geometry().clone(), older.is_whole()).await?;
                     let units = older.merge_into(&newer, Some(&output)).await?;
-                    Ok((output, Some((storage, units))))
+                    Ok((output, Some(units)))
                 },
-                || self.semaphore.finalize(id, true).map_err(Into::into),
             )
             .await
     }

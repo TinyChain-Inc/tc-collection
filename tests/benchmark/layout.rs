@@ -6,10 +6,10 @@ use fensor::TensorSource;
 use futures::{FutureExt, TryStreamExt, stream};
 use number_general::{FloatType, Number, NumberType};
 use safecast::CastFrom;
-use tc_collection::tensor::TensorReduceResult;
 use tc_ir::{Transact, Transaction};
 
 use super::{PersistentFile, StorageContext, Tensor, TensorSchema, Txn, id, record, setup};
+use crate::tensor::TensorReduceResult;
 
 async fn consume(source: &Tensor<Txn>, expected: f64, count: usize, mode: &str) {
     if mode == "sum" {
@@ -58,10 +58,13 @@ pub(super) async fn run() {
                 .unwrap();
 
                 let dir = txn.subcontext_unique().context().await.unwrap();
+                let store = crate::persistence::storage::Store::create(dir.clone())
+                    .await
+                    .unwrap();
                 let native = fensor::Tensor::<PersistentFile, f64>::from_sparse_elements(
-                    dir.clone(),
+                    store.base().clone(),
                     fensor::TensorSchema::new(schema.dtype(), shape.as_slice().into()).unwrap(),
-                    schema.layout(),
+                    fensor::Layout::Sparse { axis: Some(0) },
                     capacity,
                     stream::iter(values.iter().enumerate().filter(|(_, v)| **v != 0.0).map(
                         |(i, &v)| {
@@ -77,8 +80,9 @@ pub(super) async fn run() {
                 .unwrap();
 
                 let geometry = native.storage_geometry().clone();
-                native.sync_all().await.unwrap();
-                drop(native);
+                crate::tensor::fixture::publish_native::<Txn, f64>(native, store)
+                    .await
+                    .unwrap();
                 let tensor = Tensor::<Txn>::load(dir, schema).boxed().await.unwrap();
                 for version in 0..depth {
                     let next = txn.at(11 + version);

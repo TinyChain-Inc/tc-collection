@@ -4,10 +4,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use collate::Collate;
 use futures::{TryStreamExt, stream};
-use tc_collection::Restore;
 use tc_value::{Value, ValueCollator};
 
 use super::*;
+use crate::Restore;
 
 #[derive(Clone)]
 struct Counted<C> {
@@ -49,11 +49,7 @@ pub(super) async fn run() {
 
 async fn primary_reads() {
     for indexes in [0, 1, 8] {
-        let (_root, txn) = TestTxn::owned(
-            storage_id(1),
-            RESIDENT_CACHE_BYTES,
-            MATERIALIZED_TENSOR_BYTES,
-        );
+        let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
         let column = |name: &str| Column {
             name: name.parse().unwrap(),
@@ -105,11 +101,7 @@ async fn restoration() {
     for table in [false, true] {
         for rows in [256u64, 4096] {
             for depth in [0, 16] {
-                let (_root, txn) = TestTxn::owned(
-                    storage_id(1),
-                    RESIDENT_CACHE_BYTES,
-                    MATERIALIZED_TENSOR_BYTES,
-                );
+                let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
                 let target = create(&txn, table).await;
                 let source = create(&txn, table).await;
@@ -153,21 +145,14 @@ async fn restoration() {
 
 async fn tied_keys() {
     for size in [64, 256, 1024] {
-        let (_root, txn) = TestTxn::owned(
-            storage_id(1),
-            RESIDENT_CACHE_BYTES,
-            MATERIALIZED_TENSOR_BYTES,
-        );
+        let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
         let count = Arc::new(AtomicUsize::new(0));
         let native = b_tree::BTreeLock::create(
-            tc_collection::btree::BTreeSchema::try_from(vec![
-                tc_collection::btree::BTreeColumnSchema {
-                    name: "key".into(),
-                    dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
-                    max_size: None,
-                },
-            ])
+            crate::btree::BTreeSchema::try_from(vec![crate::btree::BTreeColumnSchema {
+                name: "key".into(),
+                dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
+            }])
             .unwrap(),
             Counted {
                 inner: ValueCollator::default(),
@@ -249,11 +234,7 @@ async fn unions() {
 
 async fn tensor_history() {
     for depth in [0, 16, 128, 512] {
-        let (_root, txn) = TestTxn::owned(
-            storage_id(1),
-            RESIDENT_CACHE_BYTES,
-            MATERIALIZED_TENSOR_BYTES,
-        );
+        let (_root, txn) = TestTxn::owned(storage_id(1), RESIDENT_CACHE_BYTES);
 
         let schema = TensorSchema::new(
             NumberType::Float(number_general::FloatType::F64),
@@ -262,9 +243,10 @@ async fn tensor_history() {
         )
         .unwrap();
 
-        let tensor = Tensor::<TestTxn>::create(txn.context().await.unwrap(), schema, 1)
-            .await
-            .unwrap();
+        let tensor =
+            crate::tensor::fixture::create::<TestTxn>(txn.context().await.unwrap(), schema, 1)
+                .await
+                .unwrap();
 
         for version in 0..depth {
             let writer = txn.at(version + 2);
