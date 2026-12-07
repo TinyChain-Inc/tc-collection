@@ -210,8 +210,7 @@ Native adapters preserve payload tags and validate child/separator cardinality.
 Completed decoded payload vectors discard spare capacity once before native
 cache admission, including the outer vectors of leaf keys and numeric blocks.
 Storage containing old copied-minimum internal nodes must be recreated; loading
-never migrates or repairs it. Collection wire values and the hash formula retain
-their existing definitions; correcting tied-row ordering can change affected
+never migrates or repairs it. Correcting tied-row ordering can change affected
 BTree/Table digests.
 
 For transaction `T`, a read observes canonical state, committed versions no
@@ -410,11 +409,12 @@ the schema's scalar-sparse default. Dense values use dense storage. This packing
 policy is independent of semantic identity. Native schemas convert to and from
 a collection class path and a Value for strict reopening. Collection identity
 combines class and semantic schema with ordered contents using SHA-256. It
-includes column and index definitions and excludes physical layout. Sparse Tensor
-identity hashes ordered nonzero entries. Dense Tensor identity and native capture
-integrity hash bounded row-major value batches, preserving the signs of real and
-complex zero components. Native capture integrity also includes the reopening
-descriptor. All hashing operates on native values.
+includes column and index definitions and excludes physical layout. The schema
+and polymorphic row values include canonical class descriptors at this boundary.
+Sparse Tensor identity hashes ordered nonzero entries. Dense Tensor identity
+and native capture integrity hash bounded row-major value batches using the
+shared numeric digest, which normalizes signed zero. Native capture integrity
+also includes the reopening descriptor. All hashing operates on native values.
 
 The caller coordinates publication and retention. `Restore::restore` validates kind and semantic schema, builds
 insert/delete deltas in separate owner-local staging storage, and installs the pending
@@ -587,9 +587,9 @@ account for implicit zeros. Supported forward slices and permutations retain
 indexed planning through owned expressions. Other mappings and computed
 matrix or Fourier results stream logical requests in bounded batches.
 
-Literal PUT dispatch consumes its inputs only on a matching constructor;
-`Collection::from_put` returns `LiteralPut::Unmatched` with the original owned
-key and value otherwise. Callers continue ordinary dispatch without copying them.
+Callers select the Tensor literal constructor by its native class path before
+resolving the arguments. `Tensor::from_literal` consumes the resolved native
+key and value and constructs a fresh Tensor.
 
 Tensor inputs use checked dtype conversion before storage or mutation. Sparse
 literal and wire entries must remain nonzero in the declared dtype.

@@ -13,7 +13,6 @@ mod stream;
 mod view;
 
 pub use b_table::{ColumnRange, Range, Row};
-use futures::TryStreamExt;
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, Map, Transact, TxnId};
 use tc_value::Value;
@@ -49,13 +48,6 @@ impl<Txn: crate::StorageContext> From<PersistentTable<Txn>> for Table<Txn> {
 }
 
 impl<Txn: crate::StorageContext> Table<Txn> {
-    pub(crate) async fn hash_contents(&self, id: TxnId) -> TCResult<tc_ir::Sha256Hash> {
-        Ok(async_hash::hash_try_stream::<async_hash::Sha256, _, _, _>(
-            Box::pin(self.rows(id)).await?.map_ok(|row| row.into_vec()),
-        )
-        .await?)
-    }
-
     pub fn is_persistent(&self) -> bool {
         matches!(self, Self::File(_))
     }

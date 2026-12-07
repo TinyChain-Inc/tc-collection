@@ -12,7 +12,7 @@ use std::ops::Bound;
 
 use file::{BTreeBase, BTreeSlice};
 use tc_error::TCResult;
-use tc_ir::{Sha256Hash, Transact, TxnId};
+use tc_ir::{Transact, TxnId};
 use tc_value::Value;
 pub use schema::{BTreeColumnSchema, BTreeSchema, StorageConfig};
 pub use stream::Keys;
@@ -98,11 +98,6 @@ impl<Txn: crate::StorageContext> BTree<Txn> {
             }
             Self::Slice(slice) => slice.keys(txn_id).await,
         }
-    }
-
-    pub(crate) async fn hash_contents(&self, id: TxnId) -> tc_error::TCResult<Sha256Hash> {
-        async_hash::hash_try_stream::<async_hash::Sha256, _, _, _>(Box::pin(self.keys(id)).await?)
-            .await
     }
 
     pub async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> tc_error::TCResult<bool> {

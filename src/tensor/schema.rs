@@ -102,14 +102,9 @@ impl TensorSchema {
         self.value(None)
     }
 
-    pub(super) fn into_default_sparse(mut self) -> Self {
+    pub(crate) fn into_default_sparse(mut self) -> Self {
         self.sparse_axis = self.shape().len().checked_sub(1);
         self
-    }
-
-    // Keep the sparse state hash domain independent of the wire envelope.
-    pub(crate) fn sparse_hash_schema(&self) -> Value {
-        self.value(Some(Value::from(SPARSE_TAG)))
     }
 
     fn value(&self, sparse: Option<Value>) -> Value {
