@@ -1,6 +1,6 @@
 use async_hash::{Hash, SequenceHash, Sha256};
 use futures::TryStreamExt;
-use number_general::{Complex, Float, Number};
+use number_general::Number;
 use tc_error::TCResult;
 use tc_ir::Sha256Hash;
 
@@ -9,31 +9,16 @@ where
     T: Copy + Default + PartialEq + Into<Number> + Send,
 {
     let mut digest = SequenceHash::<Sha256>::default();
-    // A Tensor has one dtype. Real zeros have two signs; complex zeros have four.
-    let mut zeros = [None::<Sha256Hash>; 4];
+    let zero = T::default();
+    let zero_hash = Hash::<Sha256>::hash(zero.into());
     let mut remaining = 128;
     while let Some(values) = blocks.try_next().await? {
         tokio::task::coop::consume_budget().await;
         for value in values {
-            let number = value.into();
-            let hash = if value == T::default() {
-                let slot = match number {
-                    Number::Float(Float::F32(value)) => usize::from(value.is_sign_negative()),
-                    Number::Float(Float::F64(value)) => usize::from(value.is_sign_negative()),
-                    Number::Complex(Complex::C32(value)) => {
-                        usize::from(value.re.is_sign_negative()) * 2
-                            + usize::from(value.im.is_sign_negative())
-                    }
-                    Number::Complex(Complex::C64(value)) => {
-                        usize::from(value.re.is_sign_negative()) * 2
-                            + usize::from(value.im.is_sign_negative())
-                    }
-                    _ => 0,
-                };
-
-                *zeros[slot].get_or_insert_with(|| Hash::<Sha256>::hash(number))
+            let hash = if value == zero {
+                zero_hash
             } else {
-                Hash::<Sha256>::hash(number)
+                Hash::<Sha256>::hash(value.into())
             };
 
             digest.update_hash(&hash);

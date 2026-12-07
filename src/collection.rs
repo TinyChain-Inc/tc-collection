@@ -1,6 +1,7 @@
-use async_hash::{Digest, Hash, Sha256, hash_try_stream};
+use async_hash::{Digest, Hash, Output, SequenceHash, Sha256, hash_try_stream};
+use futures::TryStreamExt;
 use safecast::{CastFrom, TryCastFrom};
-use tc_ir::{Sha256Hash, Transact, TxnId};
+use tc_ir::{Sha256Hash, Transact, TxnId, Typed};
 use tc_value::Value;
 use tc_value::class::NativeClass;
 
@@ -10,7 +11,8 @@ use crate::tensor::Tensor;
 
 fn hash_collection(descriptor: (pathlink::PathBuf, Value), contents: Sha256Hash) -> Sha256Hash {
     let mut digest = Sha256::new();
-    digest.update(Hash::<Sha256>::hash(descriptor));
+    digest.update(Hash::<Sha256>::hash(&descriptor.0));
+    digest.update(Hash::<Sha256>::hash(Typed(&descriptor.1)));
     digest.update(contents);
     digest.finalize()
 }
@@ -175,7 +177,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         {
             let descriptor = (
                 crate::TensorType.path(),
-                tensor.schema()?.sparse_hash_schema(),
+                tensor.schema()?.into_default_sparse().into(),
             );
             let elements = tensor.sparse_elements(txn_id).await?;
             let contents = hash_try_stream::<Sha256, _, _, _>(elements).await?;
@@ -189,8 +191,17 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
     pub async fn hash_native_capture(&self, txn_id: TxnId) -> tc_error::TCResult<Sha256Hash> {
         let descriptor = self.schema()?.into();
         let hash = match self {
-            Self::BTree(view) => Box::pin(view.hash_contents(txn_id)).await?,
-            Self::Table(table) => Box::pin(table.hash_contents(txn_id)).await?,
+            Self::BTree(view) => {
+                let rows = Box::pin(view.keys(txn_id)).await?.map_ok(TypedRow);
+                hash_try_stream::<Sha256, _, _, _>(rows).await?
+            }
+            Self::Table(table) => {
+                let rows = Box::pin(table.rows(txn_id))
+                    .await?
+                    .map_ok(|row| TypedRow(row.into_vec()));
+
+                hash_try_stream::<Sha256, _, _, _>(rows).await?
+            }
             Self::Tensor(tensor) => Box::pin(tensor.hash_contents(txn_id)).await?,
         };
 
@@ -236,6 +247,19 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
             Self::Table(table) => Some(table),
             _ => None,
         }
+    }
+}
+
+struct TypedRow(Vec<Value>);
+
+impl<D: Digest> Hash<D> for TypedRow {
+    fn hash(self) -> Output<D> {
+        let mut digest = SequenceHash::<D>::default();
+        for value in self.0 {
+            digest.update_hash(&Hash::<D>::hash(Typed(&value)));
+        }
+
+        digest.finish()
     }
 }
 

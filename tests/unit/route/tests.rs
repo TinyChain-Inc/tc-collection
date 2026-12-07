@@ -4,19 +4,16 @@ use std::sync::Arc;
 
 use freqfs::Cache;
 use futures::TryStreamExt;
-use pathlink::{PathLabel, PathSegment, path_label};
+use pathlink::PathSegment;
 use safecast::TryCastFrom;
 use tc_error::TCError;
 use tc_ir::{Scalar, Transact, Transaction};
 use tc_value::Value;
 
-use super::*;
-use crate::btree::BTree;
-use crate::btree::BTreeColumnSchema;
+use crate::btree::{BTree, BTreeColumnSchema};
 use crate::test::{TempRoot, TestTxn};
 use crate::{CopyFrom, Restore, StorageContext};
-
-const SERVICE: PathLabel = path_label(&["service", "example", "data", "1.0.0"]);
+use super::*;
 
 #[allow(dead_code)]
 #[derive(Debug)]
@@ -169,33 +166,6 @@ async fn btree_view() -> (Arc<TempRoot>, BTree<TestTxn>) {
     let view = btree;
 
     (root, view)
-}
-
-#[tokio::test]
-async fn unmatched_literal_put_returns_owned_inputs() {
-    let txn = TestTxn::fresh(1);
-    let link = SERVICE.into();
-    let text = "payload".repeat(4096);
-    let original = text.as_ptr();
-    let result = Collection::from_put(
-        &txn,
-        &link,
-        TestState::from(7_u64),
-        TestState::from(Value::String(text)),
-    )
-    .await
-    .unwrap();
-
-    let LiteralPut::Unmatched {
-        key: TestState::Value(Value::Number(key)),
-        value: TestState::Value(Value::String(value)),
-    } = result
-    else {
-        panic!("expected original PUT inputs");
-    };
-
-    assert_eq!(key, 7_u64.into());
-    assert_eq!(value.as_ptr(), original);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
@@ -441,7 +411,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
             };
             let f64_type = number_general::FloatType::F64.into();
             let key = TestState::Tuple(vec![dtype(f64_type), shape()]);
-            let value = crate::tensor::route::tensor_literal(&txn, key, literal())
+            let value = crate::tensor::Tensor::from_literal(&txn, key, literal())
                 .await
                 .unwrap();
 
@@ -451,9 +421,11 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 TestState::Tuple(vec![0_u64.into()]),
                 256_u64.into(),
             ])]);
-            let error = crate::tensor::route::tensor_literal(&txn, key, entries)
+
+            let error = crate::tensor::Tensor::from_literal(&txn, key, entries)
                 .await
                 .unwrap_err();
+
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
             for (fields, message) in [
                 (vec![], "Tensor literal key must be"),
@@ -473,7 +445,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                     "Tensor literal value count differs from shape",
                 ),
             ] {
-                let error = crate::tensor::route::tensor_literal(
+                let error = crate::tensor::Tensor::from_literal(
                     &txn,
                     TestState::Tuple(fields),
                     TestState::Tuple(vec![1_u64.into()]),
@@ -491,7 +463,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 TestState::from(Value::Number(2.5.into())),
             ])]);
 
-            let sparse = crate::tensor::route::tensor_literal(&txn, key, entries)
+            let sparse = crate::tensor::Tensor::from_literal(&txn, key, entries)
                 .await
                 .unwrap();
 
@@ -523,7 +495,8 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                     dtype(number_general::ComplexType::C64.into()),
                     shape(),
                 ]);
-                let complex = crate::tensor::route::tensor_literal(&txn, key, literal())
+
+                let complex = crate::tensor::Tensor::from_literal(&txn, key, literal())
                     .await
                     .unwrap();
 
@@ -696,13 +669,14 @@ async fn tensor_literals_and_streams_reject_the_same_noncanonical_inputs() {
         ] {
             let metadata = Value::Tuple(vec![Value::from(dtype), Value::Tuple(vec![dim])]);
             let contents = Value::Tuple(contents);
-            let error = crate::tensor::route::tensor_literal(
+            let error = crate::tensor::Tensor::from_literal(
                 &txn,
                 TestState::from(metadata.clone()),
                 TestState::from(contents.clone()),
             )
             .await
             .unwrap_err();
+
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
 
             let encoded = destream_json::encode((metadata, contents))

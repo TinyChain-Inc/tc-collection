@@ -408,54 +408,63 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
     }
 }
 
-pub(crate) async fn tensor_literal<S: CollectionState>(
-    txn: &S::Txn,
-    key: S,
-    values: S,
-) -> TCResult<Tensor<S::Txn>> {
-    let fields = key.into_tuple()?;
-    if fields.len() != 2 {
-        return Err(TCError::bad_request(
-            "Tensor literal key must be [dtype, shape]",
-        ));
-    }
-
-    let mut fields = fields.into_iter();
-    let dtype = super::schema::dtype(fields.next().expect("literal arity").into_value()?)?;
-    let dimensions = shape(fields.next().expect("literal arity"))?;
-    let mut values = values.into_tuple()?.into_iter();
-    let count = values.len() as u64;
-    let first = values.next().map(S::into_value).transpose()?;
-    let sparse = first.as_ref().is_none_or(|value| {
-        matches!(value, Value::Tuple(pair) if matches!(pair.first(), Some(Value::Tuple(_))))
-    });
-    let schema = TensorSchema::logical(dtype, dimensions, sparse)?;
-    if !sparse && count != schema.native().shape().iter().product::<u64>() {
-        return Err(TCError::bad_request(
-            "Tensor literal value count differs from shape",
-        ));
-    }
-
-    let values = first.into_iter().map(S::from).chain(values);
-    Ok(dtype_factory!(schema.dtype(), T => {
-        if sparse {
-            let entries = futures::stream::iter(values.into_iter().map(|value| {
-                let fields = value.into_tuple()?;
-                if fields.len() != 2 { return Err(TCError::bad_request("expected sparse [coordinate, value]")); }
-                let mut fields = fields.into_iter();
-                let coord = shape(fields.next().expect("sparse entry arity"))?;
-                let number = literal_number(fields.next().expect("sparse entry arity").into_value()?)?;
-                Ok((coord.into_vec(), checked_value::<T>(number)?))
-            }));
-            TensorBase::<S::Txn, T>::from_sparse_entries::<TCError>(txn, schema, entries).await?
-        } else {
-            let values = futures::stream::iter(values.into_iter().map(|value| {
-                let number = literal_number(value.into_value()?)?;
-                checked_value::<T>(number)
-            }));
-            TensorBase::<S::Txn, T>::from_values(txn, schema, values).await?
+impl<Txn: StorageContext> Tensor<Txn> {
+    /// Construct a fresh Tensor from its native literal arguments.
+    pub async fn from_literal<S: CollectionState<Txn = Txn>>(
+        txn: &Txn,
+        key: S,
+        values: S,
+    ) -> TCResult<Self> {
+        let fields = key.into_tuple()?;
+        if fields.len() != 2 {
+            return Err(TCError::bad_request(
+                "Tensor literal key must be [dtype, shape]",
+            ));
         }
-    }, dtype => return Err(TCError::bad_request(format!("unsupported Tensor dtype {dtype}")))))
+
+        let mut fields = fields.into_iter();
+        let dtype = super::schema::dtype(fields.next().expect("literal arity").into_value()?)?;
+        let dimensions = shape(fields.next().expect("literal arity"))?;
+        let mut values = values.into_tuple()?.into_iter();
+        let count = values.len() as u64;
+        let first = values.next().map(S::into_value).transpose()?;
+        let sparse = first.as_ref().is_none_or(|value| {
+            matches!(value, Value::Tuple(pair) if matches!(pair.first(), Some(Value::Tuple(_))))
+        });
+
+        let schema = TensorSchema::logical(dtype, dimensions, sparse)?;
+        if !sparse && count != schema.native().shape().iter().product::<u64>() {
+            return Err(TCError::bad_request(
+                "Tensor literal value count differs from shape",
+            ));
+        }
+
+        let values = first.into_iter().map(S::from).chain(values);
+        Ok(dtype_factory!(schema.dtype(), T => {
+            if sparse {
+                let entries = futures::stream::iter(values.map(|value| {
+                    let fields = value.into_tuple()?;
+                    if fields.len() != 2 {
+                        return Err(TCError::bad_request("expected sparse [coordinate, value]"));
+                    }
+
+                    let mut fields = fields.into_iter();
+                    let coord = shape(fields.next().expect("sparse entry arity"))?;
+                    let value = fields.next().expect("sparse entry arity").into_value()?;
+                    Ok((coord.into_vec(), checked_value::<T>(literal_number(value)?)?))
+                }));
+
+                TensorBase::<Txn, T>::from_sparse_entries::<TCError>(txn, schema, entries).await?
+            } else {
+                let values = futures::stream::iter(values.map(|value| {
+                    let number = literal_number(value.into_value()?)?;
+                    checked_value::<T>(number)
+                }));
+
+                TensorBase::<Txn, T>::from_values(txn, schema, values).await?
+            }
+        }, dtype => return Err(TCError::bad_request(format!("unsupported Tensor dtype {dtype}")))))
+    }
 }
 
 fn literal_number(value: Value) -> TCResult<Number> {

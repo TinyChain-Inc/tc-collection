@@ -30,7 +30,7 @@ where
 }
 
 #[tokio::test]
-async fn batches_preserve_element_hashes_and_zero_representations() {
+async fn batches_preserve_element_hashes() {
     check(Vec::<u8>::new()).await;
     check(vec![0u8; 4097]).await;
     check(vec![0f32, -0f32, 1., f32::NAN, f32::INFINITY, -0.]).await;
@@ -45,7 +45,7 @@ async fn batches_preserve_element_hashes_and_zero_representations() {
 
 #[cfg(feature = "complex")]
 #[tokio::test]
-async fn complex_zero_signs_are_independent() {
+async fn complex_zero_components_follow_numeric_hashing() {
     let signs = [(0., 0.), (0., -0.), (-0., 0.), (-0., -0.)];
     check(
         signs
