@@ -127,9 +127,12 @@ async fn point_miss_and_scan_setup_survive_compaction() {
 
 #[tokio::test]
 async fn restoration_and_reinsertion_preserve_numeric_representation() {
+    use std::ops::Bound;
+
+    use futures::TryStreamExt;
+    use number_general::{Float, Number};
     use tc_value::{NumberType, Value, ValueType};
 
-    use crate::Collection;
     use crate::btree::{BTreeColumnSchema, BTreeSchema};
 
     let (_, txn) = setup().await;
@@ -165,23 +168,33 @@ async fn restoration_and_reinsertion_preserve_numeric_representation() {
         .await
         .unwrap();
 
-    let expected = Collection::BTree(Box::new(crate::btree::BTree::File(source.clone())))
-        .hash(writer.id())
-        .await
-        .unwrap();
+    let check_zero = async |id, negative| {
+        let mut keys = target
+            .keys(id, (Bound::Unbounded, Bound::Unbounded), false)
+            .await
+            .unwrap();
+
+        let key = keys.try_next().await.unwrap().unwrap();
+        let [Value::Number(Number::Float(Float::F64(zero)))] = key.as_slice() else {
+            panic!("expected one f64 key, got {key:?}");
+        };
+
+        assert_eq!(*zero, 0.);
+        assert_eq!(zero.is_sign_negative(), negative);
+        assert!(keys.try_next().await.unwrap().is_none());
+    };
 
     target.restore(&writer, &source).await.unwrap();
-    let collection = Collection::BTree(Box::new(crate::btree::BTree::File(target.clone())));
-    assert_eq!(collection.hash(writer.id()).await.unwrap(), expected);
+    check_zero(writer.id(), true).await;
     target
         .insert_row(&writer, vec![Value::from(0u64)])
         .await
         .unwrap();
 
-    assert_eq!(collection.hash(writer.id()).await.unwrap(), expected);
+    check_zero(writer.id(), true).await;
     target.commit(writer.id()).await.unwrap();
     target.finalize(&writer.id()).await.unwrap();
-    assert_eq!(collection.hash(txn.at(12).id()).await.unwrap(), expected);
+    check_zero(txn.at(12).id(), true).await;
     let writer = txn.at(12);
     target
         .delete_row(&writer, vec![Value::from(0u64)])
@@ -193,11 +206,10 @@ async fn restoration_and_reinsertion_preserve_numeric_representation() {
         .await
         .unwrap();
 
-    let replaced = collection.hash(writer.id()).await.unwrap();
-    assert_ne!(replaced, expected);
+    check_zero(writer.id(), false).await;
     target.commit(writer.id()).await.unwrap();
     target.finalize(&writer.id()).await.unwrap();
-    assert_eq!(collection.hash(txn.at(13).id()).await.unwrap(), replaced);
+    check_zero(txn.at(13).id(), false).await;
 }
 
 #[tokio::test]

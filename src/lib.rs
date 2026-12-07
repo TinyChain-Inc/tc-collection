@@ -8,6 +8,7 @@ mod persistent_file;
 mod stream;
 mod txn;
 mod view;
+
 pub mod btree;
 pub mod collection;
 pub mod route;

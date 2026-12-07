@@ -7,12 +7,12 @@
   {
     "path": "deps/b-table",
     "repository": "https://github.com/TinyChain-Inc/b-table.git",
-    "revision": "1f242fb9e9f5c8ed750b2dca885e4e2a5d9c0b2e"
+    "revision": "42fc307da464d98ebf348051fba4609862b8ed1a"
   },
   {
     "path": "deps/b-tree",
     "repository": "https://github.com/TinyChain-Inc/b-tree.git",
-    "revision": "2980650d86838d3e27d25f6c1e91363b4e78da76"
+    "revision": "d45e047d3c1126bcd0e91887bdd75263195c8d97"
   },
   {
     "path": "deps/collate",
@@ -27,12 +27,12 @@
   {
     "path": "deps/destream_json",
     "repository": "https://github.com/TinyChain-Inc/destream_json",
-    "revision": "7d524014efb4373c5b000ab7f4520cce76d57c5a"
+    "revision": "efd515d0385bb664f896f726b8619c70939182f8"
   },
   {
     "path": "deps/fensor",
     "repository": "https://github.com/TinyChain-Inc/fensor.git",
-    "revision": "5f35ce4dfba25a7efa64bc3603aed11a7c2d688c"
+    "revision": "271f5675ee5806b6e2d7f4a12bc57e5e24fdb54e"
   },
   {
     "path": "deps/freqfs",
@@ -42,7 +42,7 @@
   {
     "path": "deps/ha-ndarray",
     "repository": "https://github.com/TinyChain-Inc/ha-ndarray.git",
-    "revision": "df16f7722b628df0b9cdc39b65943177e2c25886"
+    "revision": "4c228a84f345b4323ddb00cedfea241fd4e895ad"
   },
   {
     "path": "deps/hr-id",
@@ -52,7 +52,7 @@
   {
     "path": "deps/number-general",
     "repository": "https://github.com/TinyChain-Inc/number-general.git",
-    "revision": "dc9e558f01e3f07a0cc0df564acf31dfa21f7211"
+    "revision": "e0719aa6f64e4eb813cfce86d0a942329bcbea95"
   },
   {
     "path": "deps/pathlink",
@@ -77,16 +77,16 @@
   {
     "path": "tc-error",
     "repository": "https://github.com/TinyChain-Inc/tc-error.git",
-    "revision": "03b6c36a5504de943ad3ebd23baf907a7f59644a"
+    "revision": "28d4cb45bc0d68a628a93715dc65ce52024ab43b"
   },
   {
     "path": "tc-ir",
     "repository": "https://github.com/TinyChain-Inc/tc-ir.git",
-    "revision": "4c9bce45a6a1e5cbed1f0d69046b8d004171c1b3"
+    "revision": "17e0e6eed3a2ee7e16160edf5530a13fc6204a2b"
   },
   {
     "path": "tc-value",
     "repository": "https://github.com/TinyChain-Inc/tc-value.git",
-    "revision": "a459d5638edc49f9ee99e456f33010ea8bd6e9ec"
+    "revision": "4bb9c9825198d977f4e2315d8fe860f6991464b6"
   }
 ]

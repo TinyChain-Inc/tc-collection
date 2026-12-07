@@ -6,9 +6,9 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{Id, Map};
 use tc_value::Value;
 
+use super::BTree;
 use crate::Collection;
 use crate::route::CollectionState;
-use super::BTree;
 
 type BTreeBounds = (Bound<Value>, Bound<Value>);
 

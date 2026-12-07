@@ -10,10 +10,11 @@ mod stream;
 
 use std::ops::Bound;
 
-use file::{BTreeBase, BTreeSlice};
 use tc_error::TCResult;
 use tc_ir::{Transact, TxnId};
 use tc_value::Value;
+
+use file::{BTreeBase, BTreeSlice};
 pub use schema::{BTreeColumnSchema, BTreeSchema, StorageConfig};
 pub use stream::Keys;
 

@@ -10,9 +10,9 @@ use tc_error::{TCResult, bad_request};
 use tc_ir::{Id, Map, Scalar};
 use tc_value::Value;
 
+use super::selector::{KeyOrRange, cast_into_range};
 use crate::CollectionState;
 use crate::table::Table;
-use super::selector::{KeyOrRange, cast_into_range};
 
 /// Handler for schema and column-name routes.
 ///

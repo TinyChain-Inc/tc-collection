@@ -10,9 +10,9 @@ use tc_value::Value;
 use tokio::sync::Barrier;
 use tokio::time::{Duration, sleep, timeout};
 
+use super::file::{BTreeBase as BTree, BTreeSlice};
 use crate::PersistentFile;
 use crate::test::{TestTxn, init_root, load_roots, tx};
-use super::file::{BTreeBase as BTree, BTreeSlice};
 
 async fn string_tree(persistent: freqfs::DirLock<PersistentFile>) -> BTree<TestTxn> {
     let schema = super::BTreeSchema::try_from(vec![super::BTreeColumnSchema {
@@ -335,6 +335,7 @@ async fn slice_keys_match_range_view() {
 
         assert_eq!(slice.count(tx(40)).await.unwrap(), 3);
         assert!(!slice.is_empty(tx(40)).await.unwrap());
+        assert!(!slice.contains_row(tx(40), &[]).await.unwrap());
 
         // Equivalent integer/float endpoints retain inclusive/exclusive precedence.
         for (lower, upper, expected) in [
@@ -343,15 +344,29 @@ async fn slice_keys_match_range_view() {
             (Bound::Included(3.0.into()), Bound::Excluded(7.0.into()), 2),
             (Bound::Excluded(3.0.into()), Bound::Excluded(7.0.into()), 1),
         ] {
+            let includes_lower = matches!(lower, Bound::Included(_));
+            let includes_upper = matches!(upper, Bound::Included(_));
             let base = btree.slice(Value::from(3_u64)..=Value::from(7_u64), false);
+            let slice = base.slice((lower, upper), false);
+            assert_eq!(slice.count(tx(40)).await.unwrap(), expected);
             assert_eq!(
-                base.slice((lower, upper), false)
-                    .count(tx(40))
-                    .await
-                    .unwrap(),
-                expected
+                slice.contains_row(tx(40), &[3_u64.into()]).await.unwrap(),
+                includes_lower
+            );
+
+            assert_eq!(
+                slice.contains_row(tx(40), &[7_u64.into()]).await.unwrap(),
+                includes_upper
             );
         }
+
+        btree.finalize(&tx(40)).await.unwrap();
+        let error = slice
+            .contains_row(tx(40), &[9_u64.into()])
+            .await
+            .unwrap_err();
+
+        assert_eq!(error.message(), txn_lock::Error::Outdated.to_string());
     })
     .await;
 }
@@ -402,24 +417,22 @@ async fn rollback_unblocks_later_read_and_discards_pending() {
             .await
             .expect("insert pending key");
 
-        assert!(
-            timeout(
-                Duration::from_millis(50),
-                btree.contains_row(tx(11), &[Value::from("k")]),
-            )
-            .await
-            .is_err(),
-            "later txn read should block while earlier overlapping write is pending"
-        );
+        let key = [Value::from("k")];
+        let excluded = btree.slice(..Value::from("k"), false);
+        assert!(matches!(
+            futures::poll!(std::pin::pin!(excluded.contains_row(tx(11), &key))),
+            std::task::Poll::Ready(Ok(false))
+        ));
+
+        let included = btree.slice(..=Value::from("k"), false);
+        let mut read = std::pin::pin!(included.contains_row(tx(11), &key));
+        assert!(futures::poll!(&mut read).is_pending());
 
         btree.rollback(&tx(10)).await.expect("rollback 10");
 
-        let visible = timeout(
-            Duration::from_secs(1),
-            btree.contains_row(tx(11), &[Value::from("k")]),
-        )
-        .await
-        .expect("later txn read should complete after rollback");
+        let visible = timeout(Duration::from_secs(1), read)
+            .await
+            .expect("later txn read should complete after rollback");
 
         assert!(!visible.unwrap(), "rolled-back key must not be visible");
     })

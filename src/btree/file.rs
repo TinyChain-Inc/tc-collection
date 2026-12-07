@@ -12,7 +12,7 @@ use std::ops::{Bound, RangeBounds};
 use std::sync::Arc;
 
 use b_tree::{BTreeLock, Range, Schema};
-use collate::Collate;
+use collate::{Collate, OverlapsValue};
 use freqfs::DirLock;
 use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
@@ -251,8 +251,7 @@ impl<Txn: crate::StorageContext> Clone for BTreeBase<Txn> {
 #[derive(Debug, Clone)]
 pub struct BTreeSlice<Txn: crate::StorageContext> {
     btree: BTreeBase<Txn>,
-    lower: Bound<Value>,
-    upper: Bound<Value>,
+    bounds: (Bound<Value>, Bound<Value>),
     reverse: bool,
 }
 
@@ -444,8 +443,10 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
     {
         BTreeSlice {
             btree: self.clone(),
-            lower: Self::clone_bound(range.start_bound()),
-            upper: Self::clone_bound(range.end_bound()),
+            bounds: (
+                Self::clone_bound(range.start_bound()),
+                Self::clone_bound(range.end_bound()),
+            ),
             reverse,
         }
     }
@@ -506,7 +507,25 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
     /// If an earlier overlapping pending write exists, this call waits until that
     /// transaction resolves (commit/rollback/finalize) before reading.
     pub(super) async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
+        self.contains_row_in(txn_id, key, None).await
+    }
+
+    async fn contains_row_in(
+        &self,
+        txn_id: TxnId,
+        key: &[Value],
+        bounds: Option<&(Bound<Value>, Bound<Value>)>,
+    ) -> TCResult<bool> {
         self.versions.check_readable(txn_id)?;
+        if key.len() != self.schema().len() {
+            return Ok(false);
+        }
+
+        // A valid BTree schema always has a first column.
+        if bounds.is_some_and(|bounds| !bounds.contains_value(&key[0], &ValueCollator::default())) {
+            return Ok(false);
+        }
+
         let _permit = self
             .semaphore
             .read(txn_id, txn_lock::set::Range::One(Arc::new(key.to_vec())))
@@ -658,61 +677,34 @@ impl<Txn: crate::StorageContext> BTreeSlice<Txn> {
     pub(super) fn slice(&self, bounds: (Bound<Value>, Bound<Value>), reverse: bool) -> Self {
         Self {
             btree: self.btree.clone(),
-            lower: max_lower_bound(self.lower.clone(), bounds.0),
-            upper: min_upper_bound(self.upper.clone(), bounds.1),
+            bounds: (
+                max_lower_bound(self.bounds.0.clone(), bounds.0),
+                min_upper_bound(self.bounds.1.clone(), bounds.1),
+            ),
             reverse,
         }
     }
 
     pub(super) async fn keys(&self, txn_id: TxnId) -> TCResult<super::Keys> {
         self.btree
-            .keys(
-                txn_id,
-                (self.lower.clone(), self.upper.clone()),
-                self.reverse,
-            )
+            .keys(txn_id, self.bounds.clone(), self.reverse)
             .await
     }
 
     pub(super) async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
-        if !self.btree.contains_row(txn_id, key).await? {
-            return Ok(false);
-        }
-
-        let value = &key[0];
-        let after_lower = match &self.lower {
-            Bound::Included(lower) => ValueCollator::default().cmp(value, lower) != Ordering::Less,
-            Bound::Excluded(lower) => {
-                ValueCollator::default().cmp(value, lower) == Ordering::Greater
-            }
-            Bound::Unbounded => true,
-        };
-
-        let before_upper = match &self.upper {
-            Bound::Included(upper) => {
-                ValueCollator::default().cmp(value, upper) != Ordering::Greater
-            }
-            Bound::Excluded(upper) => ValueCollator::default().cmp(value, upper) == Ordering::Less,
-            Bound::Unbounded => true,
-        };
-
-        Ok(after_lower && before_upper)
+        self.btree
+            .contains_row_in(txn_id, key, Some(&self.bounds))
+            .await
     }
 
     pub(super) async fn count(&self, txn_id: TxnId) -> TCResult<u64> {
-        self.btree
-            .count_in(txn_id, (self.lower.clone(), self.upper.clone()))
-            .await
+        self.btree.count_in(txn_id, self.bounds.clone()).await
     }
 
     pub(super) async fn is_empty(&self, txn_id: TxnId) -> TCResult<bool> {
         Ok(!self
             .btree
-            .any_row_in(
-                txn_id,
-                (self.lower.clone(), self.upper.clone()),
-                self.reverse,
-            )
+            .any_row_in(txn_id, self.bounds.clone(), self.reverse)
             .await?)
     }
 }

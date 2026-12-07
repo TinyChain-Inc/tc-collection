@@ -10,10 +10,10 @@ use tc_error::TCError;
 use tc_ir::{Scalar, Transact, Transaction};
 use tc_value::Value;
 
+use super::*;
 use crate::btree::{BTree, BTreeColumnSchema};
 use crate::test::{TempRoot, TestTxn};
 use crate::{CopyFrom, Restore, StorageContext};
-use super::*;
 
 #[allow(dead_code)]
 #[derive(Debug)]

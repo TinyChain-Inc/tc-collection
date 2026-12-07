@@ -1,8 +1,7 @@
 //! Transaction-consistent Tensor streams prepared for encoding.
 
 use destream::en;
-use futures::{StreamExt, TryStreamExt};
-use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use number_general::Number;
 use tc_error::TCResult;
 use tc_ir::IntoView;
