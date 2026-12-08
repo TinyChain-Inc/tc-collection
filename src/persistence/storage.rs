@@ -23,33 +23,45 @@ pub struct CollectionMetadata(Record);
 
 #[derive(Clone, Debug)]
 enum Record {
-    Root(Option<TxnId>, Vec<Run>),
-    Commit(TxnId, Version),
+    Root(Option<TxnId>, Vec<Version>),
+    Commit(Version),
 }
 
 #[derive(Clone, Debug)]
 pub(super) struct Version {
+    /// The transaction in a receipt, or the last transaction covered by a run.
+    pub(super) through: TxnId,
     pub(super) id: Id,
     pub(super) units: u64,
 }
 
-#[derive(Clone, Debug)]
-pub(super) struct Run {
-    pub(super) through: TxnId,
-    pub(super) version: Version,
+impl Version {
+    pub(super) fn check_units(&self, units: u64) -> TCResult<()> {
+        if units == self.units {
+            Ok(())
+        } else {
+            Err(freqfs::IntegrityError::invalid_data("native version size mismatch").into())
+        }
+    }
+}
+
+impl CollectionMetadata {
+    fn committed_version(&self, txn: TxnId) -> TCResult<Version> {
+        match &self.0 {
+            Record::Commit(version) if version.through == txn => Ok(version.clone()),
+            _ => Err(missing("commit identity")),
+        }
+    }
 }
 
 impl GetSize for CollectionMetadata {
     fn get_heap_size(&self) -> usize {
         match &self.0 {
             Record::Root(_, runs) => {
-                runs.capacity() * std::mem::size_of::<Run>()
-                    + runs
-                        .iter()
-                        .map(|run| run.version.id.get_heap_size())
-                        .sum::<usize>()
+                runs.capacity() * std::mem::size_of::<Version>()
+                    + runs.iter().map(|run| run.id.get_heap_size()).sum::<usize>()
             }
-            Record::Commit(_, version) => version.id.get_heap_size(),
+            Record::Commit(version) => version.id.get_heap_size(),
         }
     }
 }
@@ -63,13 +75,12 @@ impl<'en> en::ToStream<'en> for CollectionMetadata {
                 0u8,
                 cutoff,
                 en::SeqStream::from(futures::stream::iter(
-                    runs.iter()
-                        .map(|run| (run.through, &run.version.id, run.version.units)),
+                    runs.iter().map(|run| (run.through, &run.id, run.units)),
                 )),
             )
                 .into_stream(encoder),
-            Record::Commit(id, version) => {
-                (FORMAT, 1u8, id, &version.id, version.units).into_stream(encoder)
+            Record::Commit(version) => {
+                (FORMAT, 1u8, version.through, &version.id, version.units).into_stream(encoder)
             }
         }
     }
@@ -93,7 +104,7 @@ impl de::FromStream for CollectionMetadata {
                 let cutoff = Option::<TxnId>::from_stream((), decoder).await?;
                 decoder.finish_child(&mut fields).await?;
                 let mut sequence = decoder.open_container(de::Kind::Seq, None).await?;
-                let mut runs: Vec<Run> = Vec::new();
+                let mut runs: Vec<Version> = Vec::new();
                 while sequence.slot() != de::Slot::End {
                     if runs.len() == u64::BITS as usize {
                         return Err(de::Error::custom("too many compacted collection versions"));
@@ -103,16 +114,13 @@ impl de::FromStream for CollectionMetadata {
                     if units == 0
                         || cutoff.is_none_or(|cutoff| through > cutoff)
                         || runs.last().is_some_and(|prior| {
-                            prior.through >= through || prior.version.units.ilog2() <= units.ilog2()
+                            prior.through >= through || prior.units.ilog2() <= units.ilog2()
                         })
                     {
                         return Err(de::Error::custom("invalid compacted collection version"));
                     }
 
-                    runs.push(Run {
-                        through,
-                        version: Version { id, units },
-                    });
+                    runs.push(Version { through, id, units });
 
                     decoder.finish_child(&mut sequence).await?;
                 }
@@ -121,13 +129,13 @@ impl de::FromStream for CollectionMetadata {
                 Record::Root(cutoff, runs)
             }
             1 => {
-                let id = TxnId::from_stream((), decoder).await?;
+                let through = TxnId::from_stream((), decoder).await?;
                 decoder.finish_child(&mut fields).await?;
-                let version = Id::from_stream((), decoder).await?;
+                let id = Id::from_stream((), decoder).await?;
                 decoder.finish_child(&mut fields).await?;
                 let units = u64::from_stream((), decoder).await?;
                 decoder.finish_child(&mut fields).await?;
-                Record::Commit(id, Version { id: version, units })
+                Record::Commit(Version { through, id, units })
             }
             _ => return Err(de::Error::custom("invalid collection metadata format")),
         };
@@ -297,18 +305,15 @@ impl<F: CollectionFile> Store<F> {
             .ok_or_else(|| missing("root descriptor"))
     }
 
-    pub(super) async fn frontier(&self) -> TCResult<(Option<TxnId>, Vec<Run>)> {
+    pub(super) async fn frontier(&self) -> TCResult<(Option<TxnId>, Vec<Version>)> {
         match &self.manifest()?.read::<CollectionMetadata>().await?.0 {
             Record::Root(cutoff, runs) => Ok((*cutoff, runs.clone())),
             _ => Err(missing("root descriptor")),
         }
     }
 
-    pub(super) async fn receipts(
-        &self,
-        cutoff: Option<TxnId>,
-    ) -> TCResult<BTreeMap<TxnId, Version>> {
-        let mut receipts = BTreeMap::new();
+    pub(super) async fn receipts(&self, cutoff: Option<TxnId>) -> TCResult<Vec<Version>> {
+        let mut receipts = Vec::new();
         let mut after = None;
         loop {
             let next = {
@@ -337,14 +342,15 @@ impl<F: CollectionFile> Store<F> {
                 return Err(missing("commit receipt"));
             };
 
-            match &file.read::<CollectionMetadata>().await?.0 {
-                Record::Commit(recorded, version) if *recorded == id => {
-                    receipts.insert(id, version.clone());
-                }
-                _ => return Err(missing("commit identity")),
-            }
+            let version = file
+                .read::<CollectionMetadata>()
+                .await?
+                .committed_version(id)?;
+            receipts.push(version);
         }
 
+        // Directory names sort as strings. Reopen native versions in transaction order.
+        receipts.sort_unstable_by_key(|version| version.through);
         Ok(receipts)
     }
 
@@ -357,10 +363,9 @@ impl<F: CollectionFile> Store<F> {
             .cloned()
             .ok_or_else(|| missing("commit receipt"))?;
 
-        match &file.read::<CollectionMetadata>().await?.0 {
-            Record::Commit(recorded, version) if *recorded == id => Ok(version.clone()),
-            _ => Err(missing("commit identity")),
-        }
+        file.read::<CollectionMetadata>()
+            .await?
+            .committed_version(id)
     }
 
     pub(super) async fn write_receipt(
@@ -370,13 +375,11 @@ impl<F: CollectionFile> Store<F> {
         units: u64,
     ) -> TCResult<()> {
         allocation.dir.sync_all().await?;
-        let metadata = CollectionMetadata(Record::Commit(
-            id,
-            Version {
-                id: allocation.id.clone(),
-                units,
-            },
-        ));
+        let metadata = CollectionMetadata(Record::Commit(Version {
+            through: id,
+            id: allocation.id.clone(),
+            units,
+        }));
 
         let file = self
             .commits
@@ -390,7 +393,7 @@ impl<F: CollectionFile> Store<F> {
         Ok(())
     }
 
-    pub(super) async fn publish(&self, cutoff: Option<TxnId>, runs: Vec<Run>) -> TCResult<()> {
+    pub(super) async fn publish(&self, cutoff: Option<TxnId>, runs: Vec<Version>) -> TCResult<()> {
         self.manifest()?
             .replace_all(F::from(CollectionMetadata(Record::Root(cutoff, runs))))
             .await?;
@@ -421,7 +424,7 @@ impl<F: CollectionFile> Store<F> {
 
     pub async fn reclaim(&self) -> TCResult<()> {
         let (cutoff, runs) = self.frontier().await?;
-        let protected: BTreeSet<_> = runs.into_iter().map(|run| run.version.id).collect();
+        let protected: BTreeSet<_> = runs.into_iter().map(|run| run.id).collect();
         // Register allocations and inspect leases under this same directory guard.
         // Published runs survive even when no live reader currently retains them.
         {

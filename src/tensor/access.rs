@@ -121,29 +121,21 @@ where
     }
 
     pub(super) async fn expression(&self, id: TxnId) -> TCResult<TensorExpression<T>> {
-        match &self.source {
-            Source::Base(owner) => Ok(TensorExpression::new(fensor::TensorView::new(
-                owner
-                    .read_snapshot(id, 0..owner.geometry().block_count())
-                    .await?,
-            ))?),
-            Source::Geometry(view) => {
-                let owner = view.source();
-                let snapshot = owner
-                    .read_snapshot(id, view.logical_block_range(owner.geometry())?)
-                    .await?;
+        let snapshot = if let Some((owner, range)) = self.reservation()? {
+            Some(owner.read_snapshot(id, range).await?)
+        } else {
+            None
+        };
 
-                Self::snapshot_expression(view, snapshot)
-            }
-            // A returned expression independently retains its sources and read leases.
-            Source::Expression(expr, bound) => {
-                Ok(Self::bound_expression(expr, *bound, id)?.clone())
-            }
-        }
+        self.expression_from_snapshot(id, snapshot)
     }
 
     pub(super) fn try_expression(&self, id: TxnId) -> TCResult<TensorExpression<T>> {
-        self.try_expression_with(id, std::iter::empty())
+        let snapshot = self
+            .reservation()?
+            .map(|(owner, range)| owner.try_read_snapshot(id, range))
+            .transpose()?;
+        self.expression_from_snapshot(id, snapshot)
     }
 
     /// Coalesce the bounded operand list before acquiring any owner reservation.
@@ -152,39 +144,41 @@ where
         id: TxnId,
     ) -> TCResult<[TensorExpression<T>; N]> {
         let mut requests: Vec<Reservation<'_, Txn, T>> = Vec::with_capacity(N);
-        for input in &inputs {
+        let mut selections = [None; N];
+        for (input, selection) in inputs.iter().zip(&mut selections) {
             let Some((owner, range)) = input.reservation()? else {
                 continue;
             };
 
-            if let Some((_, existing)) = requests
+            let index = if let Some((index, (_, existing))) = requests
                 .iter_mut()
-                .find(|(previous, _)| previous.same(owner))
+                .enumerate()
+                .find(|(_, (previous, _))| previous.same(owner))
             {
                 existing.start = existing.start.min(range.start);
                 existing.end = existing.end.max(range.end);
+                index
             } else {
+                let index = requests.len();
                 requests.push((owner, range));
-            }
+                index
+            };
+
+            *selection = Some(index);
         }
 
         // Failure drops every acquired snapshot. Never wait while holding another owner:
         // reciprocal expressions could otherwise deadlock across collection owners.
         let snapshots = requests
-            .iter()
-            .map(|(owner, range)| owner.try_snapshot(id, range.clone()))
+            .into_iter()
+            .map(|(owner, range)| owner.try_read_snapshot(id, range))
             .collect::<TCResult<Vec<_>>>()?;
 
         inputs
             .into_iter()
-            .map(|input| {
-                input.try_expression_with(
-                    id,
-                    requests
-                        .iter()
-                        .zip(&snapshots)
-                        .map(|((owner, _), snapshot)| (*owner, snapshot)),
-                )
+            .zip(selections)
+            .map(|(input, selection)| {
+                input.expression_from_snapshot(id, selection.map(|index| snapshots[index].clone()))
             })
             .collect::<TCResult<Vec<_>>>()?
             .try_into()
@@ -202,43 +196,23 @@ where
         }
     }
 
-    pub(super) fn try_expression_with<'a>(
+    pub(super) fn expression_from_snapshot(
         &self,
         id: TxnId,
-        snapshots: impl IntoIterator<Item = (&'a TensorBase<Txn, T>, &'a Snapshot<Txn::File, T>)>,
+        snapshot: Option<Snapshot<Txn::File, T>>,
     ) -> TCResult<TensorExpression<T>> {
-        let snapshot = |owner: &TensorBase<Txn, T>, range| {
-            if let Some((_, snapshot)) = snapshots.into_iter().find(|(base, _)| base.same(owner)) {
-                // Coalesced operands retain the same snapshot independently.
-                Ok(snapshot.clone())
-            } else {
-                owner.try_snapshot(id, range)
+        match (&self.source, snapshot) {
+            (Source::Base(_), Some(snapshot)) => {
+                Ok(TensorExpression::new(fensor::TensorView::new(snapshot))?)
             }
-        };
-
-        match &self.source {
-            Source::Base(owner) => Ok(TensorExpression::new(fensor::TensorView::new(snapshot(
-                owner,
-                0..owner.geometry().block_count(),
-            )?))?),
-            Source::Geometry(view) => Self::snapshot_expression(
-                view,
-                snapshot(
-                    view.source(),
-                    view.logical_block_range(view.source().geometry())?,
-                )?,
-            ),
-            Source::Expression(expr, bound) => {
+            (Source::Geometry(view), Some(snapshot)) => {
+                Ok(TensorExpression::new(view.with_source(snapshot)?)?)
+            }
+            (Source::Expression(expr, bound), None) => {
                 Ok(Self::bound_expression(expr, *bound, id)?.clone())
             }
+            _ => unreachable!("snapshot selection must match the Tensor source"),
         }
-    }
-
-    fn snapshot_expression(
-        view: &fensor::TensorView<TensorBase<Txn, T>>,
-        snapshot: Snapshot<Txn::File, T>,
-    ) -> TCResult<TensorExpression<T>> {
-        Ok(TensorExpression::new(view.with_source(snapshot)?)?)
     }
 
     fn bound_expression(

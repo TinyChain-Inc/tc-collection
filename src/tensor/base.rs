@@ -14,14 +14,11 @@ impl<Txn: StorageContext, T: TensorElement> TensorBase<Txn, T>
 where
     Txn::File: TensorFileEntry<T>,
 {
-    pub(super) async fn from_values<E>(
+    pub(super) async fn from_values(
         txn: &Txn,
         schema: super::TensorSchema,
-        values: impl futures::Stream<Item = Result<T, E>> + Send,
-    ) -> Result<Self, E>
-    where
-        E: From<TCError> + From<fensor::Error>,
-    {
+        values: impl futures::Stream<Item = TCResult<T>> + Send,
+    ) -> TCResult<Self> {
         let store = Store::create(txn.subcontext_unique().context().await?).await?;
         let native = fensor::Tensor::from_values(
             store.base().clone(),
@@ -31,23 +28,22 @@ where
         )
         .await?;
 
-        Ok(Self::from_native(native, store).await?)
+        Self::from_native(native, store).await
     }
 
-    pub(super) async fn from_sparse_entries<E>(
+    pub(super) async fn from_sparse_entries(
         txn: &Txn,
         schema: super::TensorSchema,
-        entries: impl futures::Stream<Item = Result<(Vec<u64>, T), E>> + Send,
-    ) -> Result<Self, E>
-    where
-        E: From<TCError> + From<fensor::Error>,
-    {
+        entries: impl futures::Stream<Item = TCResult<(Vec<u64>, T)>> + Send,
+    ) -> TCResult<Self> {
         let store = Store::create(txn.subcontext_unique().context().await?).await?;
         let layout = schema.layout();
-        let entries = entries.map(|entry| -> Result<_, E> {
+        let entries = entries.map(|entry| {
             let (coord, value) = entry?;
             if value == T::ZERO {
-                return Err(TCError::bad_request("sparse Tensor entries must be nonzero").into());
+                return Err(TCError::bad_request(
+                    "sparse Tensor entries must be nonzero",
+                ));
             }
 
             Ok((coord, value))
@@ -61,7 +57,7 @@ where
         )
         .await?;
 
-        Ok(Self::from_native(native, store).await?)
+        Self::from_native(native, store).await
     }
 }
 

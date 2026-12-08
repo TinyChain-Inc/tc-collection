@@ -28,7 +28,7 @@ struct State<D> {
     committed: BTreeMap<TxnId, Option<Arc<D>>>,
     pending: BTreeMap<TxnId, Arc<D>>,
     finalized: Option<TxnId>,
-    compacted: Vec<(storage::Run, Arc<D>)>,
+    compacted: Vec<(storage::Version, Arc<D>)>,
     replaying: Option<TxnId>,
     failed: bool,
 }
@@ -117,42 +117,29 @@ impl<D> Versions<D> {
         Loaded: Future<Output = TCResult<(Arc<D>, u64)>>,
     {
         let (finalized, runs) = store.frontier().await?;
-        let mut compacted = Vec::new();
         let mut ids = std::collections::BTreeSet::new();
+        let mut check_id = |version: &storage::Version| -> TCResult<()> {
+            if ids.insert(version.id.clone()) {
+                Ok(())
+            } else {
+                Err(freqfs::IntegrityError::invalid_data("duplicate native version").into())
+            }
+        };
+
+        let mut compacted = Vec::with_capacity(runs.len());
         for run in runs {
-            if !ids.insert(run.version.id.clone()) {
-                return Err(
-                    freqfs::IntegrityError::invalid_data("duplicate native version").into(),
-                );
-            }
-
-            let allocation = store.open(&run.version).await?;
-            let (delta, units) = load(allocation).await?;
-            if units != run.version.units {
-                return Err(
-                    freqfs::IntegrityError::invalid_data("native version size mismatch").into(),
-                );
-            }
-
+            check_id(&run)?;
+            let (delta, units) = load(store.open(&run).await?).await?;
+            run.check_units(units)?;
             compacted.push((run, delta));
         }
 
         let mut committed = BTreeMap::new();
-        for (id, version) in store.receipts(finalized).await? {
-            if !ids.insert(version.id.clone()) {
-                return Err(
-                    freqfs::IntegrityError::invalid_data("duplicate native version").into(),
-                );
-            }
-
+        for version in store.receipts(finalized).await? {
+            check_id(&version)?;
             let (delta, units) = load(store.open(&version).await?).await?;
-            if units != version.units {
-                return Err(
-                    freqfs::IntegrityError::invalid_data("native version size mismatch").into(),
-                );
-            }
-
-            committed.insert(id, Some(delta));
+            version.check_units(units)?;
+            committed.insert(version.through, Some(delta));
         }
 
         let versions = Self {
@@ -344,18 +331,12 @@ impl<D> Versions<D> {
                 continue;
             }
 
-            runs.push((
-                storage::Run {
-                    through: id,
-                    version,
-                },
-                delta,
-            ));
+            runs.push((version, delta));
 
             while runs.len() >= 2 {
                 let newer = &runs[runs.len() - 1].0;
                 let older = &runs[runs.len() - 2].0;
-                if older.version.units.ilog2() > newer.version.units.ilog2() {
+                if older.units.ilog2() > newer.units.ilog2() {
                     break;
                 }
 
@@ -363,8 +344,8 @@ impl<D> Versions<D> {
                 let (older, left) = runs.pop().expect("older run");
                 let (output, fresh) = merge(left, right, runs.is_empty()).await?;
 
-                if temporary.remove(&older.version.id).is_some() {
-                    store.discard(&older.version.id).await?;
+                if temporary.remove(&older.id).is_some() {
+                    store.discard(&older.id).await?;
                 }
 
                 // Without a fresh allocation, the callback returns the newer run's delta.
@@ -374,19 +355,17 @@ impl<D> Versions<D> {
                 };
 
                 let allocation = output.allocation();
-                if temporary.remove(&newer.version.id).is_some() {
-                    store.discard(&newer.version.id).await?;
+                if temporary.remove(&newer.id).is_some() {
+                    store.discard(&newer.id).await?;
                 }
 
                 if units != 0 {
                     temporary.insert(allocation.id().clone(), allocation.clone());
                     runs.push((
-                        storage::Run {
+                        storage::Version {
                             through: newer.through,
-                            version: storage::Version {
-                                id: allocation.id().clone(),
-                                units,
-                            },
+                            id: allocation.id().clone(),
+                            units,
                         },
                         output,
                     ));
@@ -466,7 +445,8 @@ impl<D> Versions<D> {
         self.read_state().check_writable(id)
     }
 
-    /// Check eligibility before waiting and revalidate when capturing visibility.
+    /// Acquire a read permit and select visible versions. Validate eligibility
+    /// before waiting and again when selecting versions.
     pub(crate) async fn read_snapshot<C, R>(
         &self,
         semaphore: &Semaphore<TxnId, C, R>,
@@ -479,9 +459,10 @@ impl<D> Versions<D> {
     {
         self.check_readable(id)?;
         let permit = semaphore.read(id, range).await?;
-        Ok((permit, self.visible_snapshot(id)?))
+        Ok((permit, self.visible_versions(id)?))
     }
 
+    /// Acquire a read snapshot without waiting for the permit.
     pub(crate) fn try_read_snapshot<C, R>(
         &self,
         semaphore: &Semaphore<TxnId, C, R>,
@@ -494,7 +475,7 @@ impl<D> Versions<D> {
     {
         self.check_readable(id)?;
         let permit = semaphore.try_read(id, range)?;
-        Ok((permit, self.visible_snapshot(id)?))
+        Ok((permit, self.visible_versions(id)?))
     }
 
     /// Reserve a mutation under the same bookkeeping lock used by publication.
@@ -577,7 +558,9 @@ impl<D> Versions<D> {
         merge(pending, patch).await
     }
 
-    pub fn visible_snapshot(&self, txn_id: TxnId) -> TCResult<Vec<Arc<D>>> {
+    /// Select committed versions and this transaction's pending delta. The caller
+    /// holds the reservation for any data it reads through these handles.
+    pub fn visible_versions(&self, txn_id: TxnId) -> TCResult<Vec<Arc<D>>> {
         let state = self.read_state();
         state.check_readable(txn_id)?;
 
@@ -588,7 +571,8 @@ impl<D> Versions<D> {
             .collect())
     }
 
-    pub fn committed_snapshot(&self, txn_id: TxnId) -> TCResult<Vec<Arc<D>>> {
+    /// Select the committed baseline for replacement under the caller's write permit.
+    pub fn committed_versions(&self, txn_id: TxnId) -> TCResult<Vec<Arc<D>>> {
         let state = self.read_state();
         state.check_readable(txn_id)?;
         Ok(Self::committed_deltas(&state, txn_id).cloned().collect())

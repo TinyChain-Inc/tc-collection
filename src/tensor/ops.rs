@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use fensor::{
     TensorAbs, TensorBoolean, TensorBooleanScalar, TensorCast, TensorCompare, TensorCompareScalar,
     TensorMatMul, TensorMath, TensorMathScalar, TensorMatrixUnary, TensorNumeric, TensorReduce,
@@ -29,7 +31,7 @@ macro_rules! native_binary {
     };
     (@cases $id:expr, $left:expr, $right:expr, $method:ident, $error:expr;
      $($(#[$attr:meta])* $input:ident),* $(,)?) => {
-        match (&$left, &$right) {
+        match ($left, $right) {
             $($(#[$attr])* (Tensor::$input(left), Tensor::$input(right)) => {
                 let expressions = TensorAccess::expressions([left, right], $id)?;
                 let [left, right] = expressions;
@@ -68,14 +70,14 @@ macro_rules! native_conditional {
         dtype_rows!($family => native_conditional(@cases $id, $condition, $then, $or_else))
     };
     (@cases $id:expr, $condition:expr, $then:expr, $or_else:expr; $($(#[$attr:meta])* $dtype:ident),* $(,)?) => {
-        match (&$then, &$or_else) {
+        match ($then, $or_else) {
             $($(#[$attr])* (Tensor::$dtype(left), Tensor::$dtype(right)) => {
-                let condition_source = &$condition;
-                let (condition, left, right) = if let Tensor::$dtype(condition) = &condition_source {
+                let condition_source = $condition;
+                let (condition, left, right) = if let Tensor::$dtype(condition) = condition_source {
                     let [condition, left, right] = TensorAccess::expressions([condition, left, right], $id)?;
                     (fensor::TensorExpression::new(condition.ne_scalar(Default::default()).await?)?, left, right)
                 } else {
-                    let condition = dispatch!(&$condition, value => fensor::TensorExpression::new(
+                    let condition = dispatch!(condition_source, value => fensor::TensorExpression::new(
                         value.try_expression($id)?.ne_scalar(Default::default()).await?
                     )?);
                     let [left, right] = TensorAccess::expressions([left, right], $id)?;
@@ -110,8 +112,10 @@ macro_rules! native_terminal {
 macro_rules! binary_methods {
     ($($method:ident($($dispatch:tt)*));* $(;)?) => {$(
         pub async fn $method(&self, id: TxnId, right: &Self) -> TCResult<Self> {
-            let (left, right) = self.broadcast_pair(right)?;
-            let data = native_binary!(id, left, right, $method, $($dispatch)*, TCError::bad_request(
+            let shape = broadcast_shape(self.shape(), right.shape())?;
+            let left = self.broadcast_operand(&shape)?;
+            let right = right.broadcast_operand(&shape)?;
+            let data = native_binary!(id, left.as_ref(), right.as_ref(), $method, $($dispatch)*, TCError::bad_request(
                 concat!(stringify!($method), " requires matching supported Tensor dtypes"),
             ));
 
@@ -143,11 +147,13 @@ macro_rules! unary_methods {
 }
 
 impl<Txn: StorageContext> Tensor<Txn> {
-    fn broadcast_pair(&self, right: &Self) -> TCResult<(Self, Self)> {
-        let shape = broadcast_shape(self.shape(), right.shape())?;
-        let left = self.clone().broadcast(shape.clone())?;
-        let right = right.clone().broadcast(shape)?;
-        Ok((left, right))
+    fn broadcast_operand(&self, shape: &Shape) -> TCResult<Cow<'_, Self>> {
+        if self.shape() == shape.as_slice() {
+            super::TensorSchema::validate_geometry(shape, self.layout())?;
+            Ok(Cow::Borrowed(self))
+        } else {
+            Ok(Cow::Owned(self.clone().broadcast(shape.clone())?))
+        }
     }
 
     binary_methods! {
@@ -173,12 +179,12 @@ impl<Txn: StorageContext> Tensor<Txn> {
         let (left_shape, right_shape) =
             fensor::matmul_broadcast_shapes(self.shape(), right.shape())?;
 
-        let left = self.clone().broadcast(left_shape)?;
-        let right = right.clone().broadcast(right_shape)?;
+        let left = self.broadcast_operand(&left_shape)?;
+        let right = right.broadcast_operand(&right_shape)?;
         let data = native_binary!(
             id,
-            left,
-            right,
+            left.as_ref(),
+            right.as_ref(),
             matmul,
             all,
             TCError::bad_request("matmul requires matching supported Tensor dtypes",)
@@ -365,10 +371,11 @@ impl<Txn: StorageContext> Tensor<Txn> {
             or_else.shape(),
         )?;
 
-        let condition = self.clone().broadcast(shape.clone())?;
-        let then = then.clone().broadcast(shape.clone())?;
-        let or_else = or_else.clone().broadcast(shape)?;
-        let data = native_conditional!(id, condition, then, or_else, all);
+        let condition = self.broadcast_operand(&shape)?;
+        let then = then.broadcast_operand(&shape)?;
+        let or_else = or_else.broadcast_operand(&shape)?;
+        let data =
+            native_conditional!(id, condition.as_ref(), then.as_ref(), or_else.as_ref(), all);
 
         Ok(data)
     }

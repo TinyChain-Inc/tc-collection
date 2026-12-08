@@ -1,5 +1,5 @@
-use async_hash::{Digest, Hash, Output, SequenceHash, Sha256, hash_try_stream};
-use futures::TryStreamExt;
+use async_hash::{Digest, Hash, SequenceHash, Sha256, hash_try_stream};
+use futures::{TryStream, TryStreamExt};
 use safecast::{CastFrom, TryCastFrom};
 use tc_ir::{Sha256Hash, Transact, TxnId, Typed};
 use tc_value::Value;
@@ -190,15 +190,8 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
     pub async fn hash_native_capture(&self, txn_id: TxnId) -> tc_error::TCResult<Sha256Hash> {
         let descriptor = self.schema()?.into();
         let hash = match self {
-            Self::BTree(view) => {
-                let rows = Box::pin(view.keys(txn_id)).await?.map_ok(TypedRow);
-                hash_try_stream::<Sha256, _, _, _>(rows).await?
-            }
-            Self::Table(table) => {
-                let rows = Box::pin(table.rows(txn_id)).await?.map_ok(TypedRow);
-
-                hash_try_stream::<Sha256, _, _, _>(rows).await?
-            }
+            Self::BTree(view) => hash_rows(Box::pin(view.keys(txn_id)).await?).await?,
+            Self::Table(table) => hash_rows(Box::pin(table.rows(txn_id)).await?).await?,
             Self::Tensor(tensor) => Box::pin(tensor.hash_contents(txn_id)).await?,
         };
 
@@ -225,17 +218,31 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
     }
 }
 
-struct TypedRow<R>(R);
-
-impl<D: Digest, R: AsRef<[Value]>> Hash<D> for TypedRow<R> {
-    fn hash(self) -> Output<D> {
-        let mut digest = SequenceHash::<D>::default();
-        for value in self.0.as_ref() {
-            digest.update_hash(&Hash::<D>::hash(Typed(value)));
+async fn hash_rows<R, E>(
+    mut rows: impl TryStream<Ok = R, Error = E> + Unpin,
+) -> tc_error::TCResult<Sha256Hash>
+where
+    R: AsRef<[Value]>,
+    E: Into<tc_error::TCError>,
+{
+    let mut digest = SequenceHash::<Sha256>::default();
+    let mut remaining = 128;
+    while let Some(row) = rows.try_next().await.map_err(Into::into)? {
+        let mut fields = SequenceHash::<Sha256>::default();
+        for value in row.as_ref() {
+            fields.update_hash(&Hash::<Sha256>::hash(Typed(value)));
         }
 
-        digest.finish()
+        digest.update_hash(&fields.finish());
+        drop(row);
+        remaining -= 1;
+        if remaining == 0 {
+            tokio::task::yield_now().await;
+            remaining = 128;
+        }
     }
+
+    Ok(digest.finish())
 }
 
 impl<Txn: crate::StorageContext> crate::Restore for Collection<Txn> {

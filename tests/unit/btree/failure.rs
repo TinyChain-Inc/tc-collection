@@ -71,7 +71,7 @@ async fn point_miss_and_scan_setup_survive_compaction() {
         tree.insert_row(&newer, vec![2u64.into()]).await.unwrap();
         tree.commit(newer.id()).await.unwrap();
         let later = txn.at(12);
-        let snapshot = tree.versions.visible_snapshot(later.id()).unwrap();
+        let snapshot = tree.versions.visible_versions(later.id()).unwrap();
         let (entered, mut observed) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         let mut pause = Some((entered, paused));
@@ -294,7 +294,7 @@ async fn interrupted_tree_mutation_is_discarded_by_rollback() {
 
         let delta = tree.pending_delta_for_txn(&txn).await.unwrap();
         delta.delete(vec![1u64.into()]).await.unwrap();
-        let snapshot = tree.versions.visible_snapshot(txn.id()).unwrap();
+        let snapshot = tree.versions.visible_versions(txn.id()).unwrap();
         let blocked = delta.inserts.write().await;
         let mut insert = Box::pin(tree.insert_row(&txn, vec![1u64.into()]));
         assert!(futures::poll!(&mut insert).is_pending());
@@ -712,7 +712,7 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
         assert_eq!(
             owner
                 .versions
-                .visible_snapshot(stale)
+                .visible_versions(stale)
                 .err()
                 .unwrap()
                 .message(),
@@ -740,7 +740,7 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
     assert_eq!(
         owner
             .versions
-            .visible_snapshot(id(11))
+            .visible_versions(id(11))
             .err()
             .unwrap()
             .message(),
@@ -756,7 +756,7 @@ async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
             .unwrap(),
     );
 
-    assert!(owner.versions.visible_snapshot(id(12)).is_ok());
+    assert!(owner.versions.visible_versions(id(12)).is_ok());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]

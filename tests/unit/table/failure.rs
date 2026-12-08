@@ -86,7 +86,7 @@ async fn selected_delta_baseline_and_scan_setup_survive_finalized_workspace_clea
 
         table.commit(txn.id()).await.unwrap();
         let later = txn.at(11);
-        let snapshot = table.versions.visible_snapshot(later.id()).unwrap();
+        let snapshot = table.versions.visible_versions(later.id()).unwrap();
         let (entered, mut observed) = tokio::sync::oneshot::channel();
         let (resume, paused) = tokio::sync::oneshot::channel();
         let mut pause = Some((entered, paused));
@@ -372,7 +372,7 @@ async fn interrupted_table_mutation_is_discarded_by_rollback() {
                 .await
                 .unwrap();
 
-            let snapshot = table.versions.visible_snapshot(txn.id()).unwrap();
+            let snapshot = table.versions.visible_versions(txn.id()).unwrap();
             if cancel {
                 let blocked = delta.inserts.write().await;
                 let mut update =

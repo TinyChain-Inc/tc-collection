@@ -27,7 +27,7 @@ where
     Tensor<Txn>: From<TensorAccess<Txn, T>>,
 {
     let schema = TensorSchema::new(T::dtype(), shape.into(), None)?;
-    let values = futures::stream::iter(values.into_iter().map(Ok::<_, tc_error::TCError>));
+    let values = futures::stream::iter(values.into_iter().map(Ok));
     let owner = TensorBase::from_values(txn, schema, values).await?;
     Ok(TensorAccess::from_base(owner).into())
 }

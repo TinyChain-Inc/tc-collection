@@ -777,7 +777,7 @@ impl<Txn: crate::StorageContext> crate::Restore for BTreeBase<Txn> {
 
         let _permit = self.try_acquire_write_permit(id, txn_lock::set::Range::All)?;
 
-        let base = self.versions.committed_snapshot(id)?;
+        let base = self.versions.committed_versions(id)?;
 
         // Replacement is relative to committed state, not the old pending delta:
         // successful publication below replaces that delta in its entirety.

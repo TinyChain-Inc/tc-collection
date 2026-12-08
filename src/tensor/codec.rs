@@ -50,19 +50,19 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
                     (payload, rows, &mut *decoder, first_pair),
                     move |(payload, mut rows, decoder, first_pair)| async move {
                         if rows.slot() == de::Slot::End {
-                            finish_payload(payload, decoder).await.map_err(InputError::Decode)?;
+                            finish_payload(payload, decoder).await.map_err(TCError::bad_request)?;
                             return Ok(None);
                         }
 
                         let pair = match first_pair {
                             Some(pair) => pair,
-                            None => decoder.open_container(de::Kind::Seq, Some(2)).await.map_err(InputError::Decode)?,
+                            None => decoder.open_container(de::Kind::Seq, Some(2)).await.map_err(TCError::bad_request)?,
                         };
                         let (coord, number) = decode_entry(rank, pair, decoder)
                             .await
-                            .map_err(InputError::Decode)?;
+                            .map_err(TCError::bad_request)?;
 
-                        decoder.finish_child(&mut rows).await.map_err(InputError::Decode)?;
+                        decoder.finish_child(&mut rows).await.map_err(TCError::bad_request)?;
                         Ok(Some(((coord, checked_value::<T>(number)?), (payload, rows, decoder, None))))
                     }
                 );
@@ -77,15 +77,15 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
                         }
 
                         if rows.slot() == de::Slot::End {
-                            finish_payload(payload, decoder).await.map_err(InputError::Decode)?;
+                            finish_payload(payload, decoder).await.map_err(TCError::bad_request)?;
                             return Ok(None);
                         }
 
                         let number = decode_number(decoder)
                             .await
-                            .map_err(InputError::Decode)?;
+                            .map_err(TCError::bad_request)?;
 
-                        decoder.finish_child(&mut rows).await.map_err(InputError::Decode)?;
+                        decoder.finish_child(&mut rows).await.map_err(TCError::bad_request)?;
                         Ok(Some((checked_value::<T>(number)?, (payload, rows, decoder, None))))
                     }
                 );
@@ -93,36 +93,8 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
                 TensorBase::<Txn, T>::from_values(&txn, schema, values).await
             };
 
-            native.map_err(|error: InputError<D::Error>| error.decode(&txn))?
+            native.map_err(|error| de::Error::custom(txn.storage_error(error)))?
         }, dtype => return Err(de::Error::custom(format!("unsupported Tensor dtype {dtype}")))))
-    }
-}
-
-// Decode failures retain the decoder's original error; native failures use its
-// normal conversion. Neither constructor needs to erase or spawn the input stream.
-enum InputError<E> {
-    Decode(E),
-    Collection(TCError),
-}
-
-impl<E> From<TCError> for InputError<E> {
-    fn from(error: TCError) -> Self {
-        Self::Collection(error)
-    }
-}
-
-impl<E> From<fensor::Error> for InputError<E> {
-    fn from(error: fensor::Error) -> Self {
-        Self::Collection(error.into())
-    }
-}
-
-impl<E: de::Error> InputError<E> {
-    fn decode(self, txn: &impl StorageContext) -> E {
-        match self {
-            Self::Decode(error) => error,
-            Self::Collection(error) => E::custom(txn.storage_error(error)),
-        }
     }
 }
 

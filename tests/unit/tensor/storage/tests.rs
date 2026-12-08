@@ -31,7 +31,7 @@ async fn failed_compaction_preserves_published_versions() {
             let Tensor::F64(value) = &tensor else {
                 unreachable!()
             };
-            let old = value.base().unwrap().snapshot(id(12)).unwrap();
+            let old = value.base().unwrap().unreserved_snapshot(id(12)).unwrap();
             let next = txn.at(11);
             if whole {
                 if !corrupt_newer {
@@ -88,7 +88,7 @@ pub(in crate::tensor) async fn corrupt_block(
     coord: &[u64],
 ) {
     let block = owner.geometry().block_position(coord).unwrap().0;
-    let snapshot = owner.versions.visible_snapshot(id).unwrap();
+    let snapshot = owner.versions.visible_versions(id).unwrap();
     let delta = snapshot.last().unwrap();
     let name = if delta.is_whole() {
         "replacement"
@@ -173,7 +173,7 @@ async fn reopen_rejects_overlapping_payload_and_zero_override() {
         };
 
         let owner = value.base().unwrap();
-        let versions = owner.versions.visible_snapshot(txn.id()).unwrap();
+        let versions = owner.versions.visible_versions(txn.id()).unwrap();
         let delta = versions.last().unwrap();
         assert!(delta.zeros().write().await.insert(vec![1]).await.unwrap());
         delta.zeros().sync().await.unwrap();
@@ -472,7 +472,7 @@ async fn owned_occupied_scan_retains_layers_and_releases_leases() {
             .unwrap();
         {
             let snapshot = owner
-                .try_snapshot(txn.id(), 0..owner.geometry().block_count())
+                .try_read_snapshot(txn.id(), 0..owner.geometry().block_count())
                 .unwrap();
 
             let lease = Arc::downgrade(snapshot._permit.as_ref().unwrap());
@@ -499,7 +499,7 @@ async fn owned_occupied_scan_retains_layers_and_releases_leases() {
 
         for consume in [false, true] {
             let snapshot = owner
-                .try_snapshot(txn.id(), 0..owner.geometry().block_count())
+                .try_read_snapshot(txn.id(), 0..owner.geometry().block_count())
                 .unwrap();
 
             let lease = Arc::downgrade(snapshot._permit.as_ref().unwrap());
@@ -643,7 +643,7 @@ async fn later_snapshots_survive_finalized_workspace_cleanup() {
 
             let owner = value.base().unwrap();
             let snapshot = owner
-                .try_snapshot(later, 0..owner.geometry().block_count())
+                .try_read_snapshot(later, 0..owner.geometry().block_count())
                 .unwrap();
 
             let entries = if sparse {
@@ -1144,7 +1144,13 @@ async fn vacant_publication_adopts_staged_ownership_without_replaying_blocks() {
             assert_eq!(Arc::strong_count(&patch.generation), 1);
             drop(copy);
             assert_eq!(Arc::strong_count(&patch), 1);
-            assert!(owner.snapshot(txn.id()).unwrap()._permit.is_none());
+            assert!(
+                owner
+                    .unreserved_snapshot(txn.id())
+                    .unwrap()
+                    ._permit
+                    .is_none()
+            );
             patch
                 .write(0, Some(vec![7.; owner.geometry().block_len(0).unwrap()]))
                 .await
@@ -1198,7 +1204,7 @@ async fn sparse_restoration_errors_and_cancellation_preserve_pending_data() {
         };
         let source_base = source_access.base().unwrap();
         let target_base = target_access.base().unwrap();
-        let deltas = source_base.versions.visible_snapshot(txn.id()).unwrap();
+        let deltas = source_base.versions.visible_versions(txn.id()).unwrap();
         {
             // Stall reads after admission while both collection reservations
             // are held. A reciprocal restore must reject the conflict immediately.
@@ -1868,7 +1874,7 @@ async fn whole_replacement_retains_coverage_through_patches_and_compaction() {
         tensor.commit(next.id()).await.unwrap();
         assert_eq!(tensor.read_value(id(12), &[1]).await.unwrap(), 5.0.into());
 
-        let snapshot = owner.snapshot(id(12)).unwrap();
+        let snapshot = owner.unreserved_snapshot(id(12)).unwrap();
         let mut keys = snapshot.occupied_blocks(0..3);
         drop(snapshot);
         tensor.finalize(&next.id()).await.unwrap();
@@ -1907,12 +1913,12 @@ async fn cutoff_reuses_whole_allocation_and_preserves_snapshots() {
             let owner = access.base().unwrap();
             tensor.write_value(&txn, &[0], 7.0.into()).await.unwrap();
             tensor.commit(txn.id()).await.unwrap();
-            let old = owner.snapshot(txn.id()).unwrap();
+            let old = owner.unreserved_snapshot(txn.id()).unwrap();
             let replacement = txn.at(11);
             tensor.fill(&replacement, fill.into()).await.unwrap();
             tensor.commit(replacement.id()).await.unwrap();
 
-            let expected = owner.snapshot(replacement.id()).unwrap().deltas[0]
+            let expected = owner.unreserved_snapshot(replacement.id()).unwrap().deltas[0]
                 .storage
                 .id()
                 .clone();
@@ -1935,7 +1941,7 @@ async fn cutoff_reuses_whole_allocation_and_preserves_snapshots() {
             let Tensor::F64(access) = &reopened else {
                 unreachable!()
             };
-            let snapshot = access.base().unwrap().snapshot(id(12)).unwrap();
+            let snapshot = access.base().unwrap().unreserved_snapshot(id(12)).unwrap();
             assert_eq!(snapshot.deltas.len(), 1);
             assert_eq!(snapshot.deltas[0].storage.id(), &expected);
             assert_eq!(values(&reopened, id(12)).await, [fill; 4]);
@@ -1983,7 +1989,7 @@ async fn reopen_classifies_invalid_delta_directories_as_recovery_required() {
                 .base()
                 .unwrap()
                 .versions
-                .visible_snapshot(txn.id())
+                .visible_versions(txn.id())
                 .unwrap();
             {
                 let mut target = versions.last().unwrap().storage.dir().clone();
@@ -2071,7 +2077,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
             let previous = owner.versions.pending_for_test(later.id());
 
             if !sparse {
-                let snapshot = owner.snapshot(later.id()).unwrap();
+                let snapshot = owner.unreserved_snapshot(later.id()).unwrap();
                 assert!(matches!(
                     snapshot.occupied_blocks(0..3).next().await,
                     Some(Err(fensor::Error::InvalidLayout(_)))
@@ -2089,7 +2095,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
 
             assert_eq!(values(&tensor, later.id()).await, [3.; 5]);
             if !sparse {
-                let snapshot = owner.snapshot(later.id()).unwrap();
+                let snapshot = owner.unreserved_snapshot(later.id()).unwrap();
                 assert!(matches!(
                     snapshot.occupied_blocks(0..3).next().await,
                     Some(Err(fensor::Error::InvalidLayout(_)))

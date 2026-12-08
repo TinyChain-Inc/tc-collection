@@ -467,7 +467,7 @@ impl<Txn: StorageContext> Tensor<Txn> {
                     Ok((coord.into_vec(), checked_value::<T>(literal_number(value)?)?))
                 }));
 
-                TensorBase::<Txn, T>::from_sparse_entries::<TCError>(txn, schema, entries).await?
+                TensorBase::<Txn, T>::from_sparse_entries(txn, schema, entries).await?
             } else {
                 let values = futures::stream::iter(values.map(|value| {
                     let number = literal_number(value.into_value()?)?;

@@ -177,7 +177,7 @@ macro_rules! persistent_files {
                     },)*
                     $(
                         $dense_tag => PersistentFile::$dense(
-                            decode_block_values::<$dtype, _>(decoder).await?,
+                            decode_block_values(decoder, std::convert::identity::<$dtype>).await?,
                         ),
                         $metadata_tag => PersistentFile::$metadata(
                             <fensor::TensorMetadata<$dtype> as de::FromStream>::from_stream(crate::tensor::MAX_TENSOR_METADATA_RANK, decoder).await?,
@@ -189,8 +189,7 @@ macro_rules! persistent_files {
                     $(
                         #[cfg(feature = "complex")]
                         $cdense_tag => PersistentFile::$cdense(
-                            decode_block_values::<(_, _), _>(decoder).await?
-                                .into_iter().map(|(re, im)| <$ctype>::new(re, im)).collect(),
+                            decode_block_values(decoder, |(re, im)| <$ctype>::new(re, im)).await?,
                         ),
                         #[cfg(feature = "complex")]
                         $cmetadata_tag => PersistentFile::$cmetadata(
@@ -241,7 +240,7 @@ persistent_files! {
     nodes [
         Metadata(crate::CollectionMetadata) = 26 => |decoder| <crate::CollectionMetadata as de::FromStream>::from_stream((), decoder).await?;
         Node(CollectionNode) = 0 => |decoder| <CollectionNode as de::FromStream>::from_stream((), decoder).await?;
-        TensorIndex(b_table::Node<u64>) = 1 => |decoder| b_tree::Node::decode_bounded::<TensorIndexRows, _>((), decoder, fensor::MAX_BLOCK_CAPACITY).await?;
+        TensorIndex(b_table::Node<u64>) = 1 => |decoder| b_tree::Node::decode_bounded(decoder, fensor::MAX_BLOCK_CAPACITY, decode_tensor_index_rows).await?;
     ]
     real [
         // Tags 30 through 41 identified the retired packed-byte sparse nodes.
@@ -263,9 +262,10 @@ persistent_files! {
 }
 
 /// Reject oversized payloads while decoding, before an untrusted length allocates.
-async fn decode_block_values<T: de::FromStream<Context = ()> + Send, D: de::Decoder>(
+async fn decode_block_values<T: de::FromStream<Context = ()>, V, D: de::Decoder>(
     decoder: &mut D,
-) -> Result<Vec<T>, D::Error> {
+    convert: impl Fn(T) -> V + Send,
+) -> Result<Vec<V>, D::Error> {
     let mut rows = decoder.open_container(de::Kind::Seq, None).await?;
     let mut values = Vec::new();
     while rows.slot() != de::Slot::End {
@@ -275,27 +275,16 @@ async fn decode_block_values<T: de::FromStream<Context = ()> + Send, D: de::Deco
 
         let value = T::from_stream((), decoder).await?;
         decoder.finish_child(&mut rows).await?;
-        values.push(value);
+        values.push(convert(value));
     }
 
     Ok(values.into_boxed_slice().into_vec())
 }
 
-struct TensorIndexRows(Vec<Vec<u64>>);
-
-impl From<TensorIndexRows> for Vec<Vec<u64>> {
-    fn from(rows: TensorIndexRows) -> Self {
-        rows.0
-    }
-}
-
-impl de::FromStream for TensorIndexRows {
-    type Context = ();
-
-    async fn from_stream<D: de::Decoder>(_: (), decoder: &mut D) -> Result<Self, D::Error> {
-        let rows = decode_block_values::<[u64; 1], _>(decoder).await?;
-        Ok(Self(rows.into_iter().map(Vec::from).collect()))
-    }
+async fn decode_tensor_index_rows<D: de::Decoder>(
+    decoder: &mut D,
+) -> Result<Vec<Vec<u64>>, D::Error> {
+    decode_block_values(decoder, |row: [u64; 1]| row.into()).await
 }
 
 impl FileLoad for PersistentFile {

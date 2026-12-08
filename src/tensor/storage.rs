@@ -903,8 +903,9 @@ where
         Arc::ptr_eq(&self.canonical, &other.canonical)
     }
 
-    fn snapshot(&self, id: TxnId) -> TCResult<Snapshot<Txn::File, T>> {
-        Ok(self.snapshot_from_visible(self.versions.visible_snapshot(id)?, None))
+    /// Select the layers for a read/modify/write under the caller's write permit.
+    fn unreserved_snapshot(&self, id: TxnId) -> TCResult<Snapshot<Txn::File, T>> {
+        Ok(self.snapshot_from_visible(self.versions.visible_versions(id)?, None))
     }
 
     fn snapshot_from_visible(
@@ -936,7 +937,7 @@ where
         Ok(self.snapshot_from_visible(visible, Some(permit)))
     }
 
-    pub(super) fn try_snapshot(
+    pub(super) fn try_read_snapshot(
         &self,
         id: TxnId,
         range: BlockRange,
@@ -973,7 +974,7 @@ where
         // A point mutation replaces a whole logical block. Read our own pending
         // changes as well as committed history, preserving neighboring values;
         // the block write reservation covers this entire read/modify/write.
-        let snapshot = self.snapshot(txn.id())?;
+        let snapshot = self.unreserved_snapshot(txn.id())?;
         let mut values = snapshot.read_logical_block(block).await?;
         values[offset] = value;
         pending.write(block, Some(values)).await?;
@@ -1006,14 +1007,15 @@ where
         // Consuming the source lets an aliased computed value release its leases
         // before publication. Another retained alias still produces a conflict.
         let range = selection.block_range();
-        let read_range = match source.reservation()? {
+        let source_reservation = source.reservation()?;
+        let read_range = match &source_reservation {
             Some((base, other)) if self.same(base) => {
                 range.start.min(other.start)..range.end.max(other.end)
             }
             _ => range.clone(),
         };
 
-        let base = self.try_snapshot(txn.id(), read_range)?;
+        let base = self.try_read_snapshot(txn.id(), read_range)?;
         let stamp = self.pending_stamp(txn.id())?;
         let geometry = self.geometry();
         let sparse = geometry.sparse_axis().is_some();
@@ -1025,14 +1027,19 @@ where
             let snapshot = if self.same(owner) {
                 &base
             } else {
-                other = owner.try_snapshot(txn.id(), 0..owner.geometry().block_count())?;
+                other = owner.try_read_snapshot(txn.id(), 0..owner.geometry().block_count())?;
                 &other
             };
 
             self.stage_full_blocks(txn, geometry.read_blocks(snapshot)?)
                 .await?
         } else {
-            let expression = source.try_expression_with(txn.id(), [(self, &base)])?;
+            let snapshot = match source_reservation {
+                Some((owner, _)) if self.same(owner) => Some(base.clone()),
+                Some((owner, range)) => Some(owner.try_read_snapshot(txn.id(), range)?),
+                None => None,
+            };
+            let expression = source.expression_from_snapshot(txn.id(), snapshot)?;
             drop(source);
 
             if complete && sparse && matches!(expression.layout(), fensor::Layout::Sparse { .. }) {
@@ -1078,7 +1085,7 @@ where
 
         let _permit = self.try_acquire_write_permit(txn.id(), selection.block_range())?;
 
-        let snapshot = self.snapshot(txn.id())?;
+        let snapshot = self.unreserved_snapshot(txn.id())?;
         let staged = self.stage(txn, false).await?;
         let size = selection.size();
         let mut start = 0;
@@ -1210,7 +1217,7 @@ where
         let block_count = self.geometry().block_count();
         let _write = self.try_acquire_write_permit(id, 0..block_count)?;
         let staged = {
-            let snapshot = source.try_snapshot(id, 0..source.geometry().block_count())?;
+            let snapshot = source.try_read_snapshot(id, 0..source.geometry().block_count())?;
             let blocks = self.geometry().read_blocks(&snapshot)?;
             self.stage_full_blocks(txn, blocks).await?
         };

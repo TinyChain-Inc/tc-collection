@@ -188,10 +188,12 @@ reports only reservation and transaction-ordering failures.
 New reads at or below the finalized cutoff return `Outdated`: canonical storage
 may already include newer values. Read admission checks the cutoff before acquiring
 a range permit, then validates and captures the read state together under the
-bookkeeping lock. The returned permit and read state form one successful admission;
-a failed capture releases its permit. Publication revalidates eligibility under
-the state lock after asynchronous preparation. These are production validity
-checks, with no additional retained frontier or semaphore history.
+bookkeeping lock. A read snapshot retains the permit and the selected version
+handles. Failure to select versions releases the permit. Mutation code with an
+existing write permit can select version handles directly. Publication
+revalidates eligibility under the state lock after asynchronous preparation.
+These are production validity checks, with no additional retained frontier or
+semaphore history.
 
 Native BTree and Table root GET handlers return a native view for a null key.
 `IntoView` acquires transaction consistency; encoding remains separate. BTree delegates
@@ -201,11 +203,11 @@ through `CollectionSchema` to the concrete owner. Creation awaits native cache
 admission, including empty index roots, before publishing the constructed owner.
 Strict loading never creates those roots.
 
-`CopyFrom::copy_from` is the public operation for copying a transaction-visible
-collection into delegated native storage. It validates that the view preserves
-its schema and canonical key order before allocating the destination.
-Restoration and ordinary reads share committed-base snapshot assembly under the
-same lifecycle guard; only ordinary reads append their own pending version.
+`CopyFrom::copy_from` uses the collection's transaction-visible reads to build
+and synchronize an independent copy in caller-delegated native storage. It
+validates that the view preserves its schema and canonical key order before
+allocating the destination. BTree and Table restoration select the committed
+baseline when computing a replacement for the destination's pending version.
 
 Native adapters preserve payload tags and validate child/separator cardinality.
 Completed decoded payload vectors discard spare capacity once before native

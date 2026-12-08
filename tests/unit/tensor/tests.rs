@@ -612,7 +612,7 @@ test!(sparse_zero_versions_suppress_older_occupancy, async {
 
     let owner = typed.base().unwrap();
     let snapshot = owner
-        .try_snapshot(id(13), 0..owner.geometry().block_count())
+        .try_read_snapshot(id(13), 0..owner.geometry().block_count())
         .unwrap();
 
     let keys: Vec<_> = snapshot
@@ -633,7 +633,7 @@ test!(sparse_zero_versions_suppress_older_occupancy, async {
     tensor.commit(id(14)).await.unwrap();
     tensor.finalize(&id(14)).await.unwrap();
     let snapshot = owner
-        .try_snapshot(id(15), 0..owner.geometry().block_count())
+        .try_read_snapshot(id(15), 0..owner.geometry().block_count())
         .unwrap();
 
     assert!(
@@ -1878,12 +1878,36 @@ test!(tensor_facade_broadcast_roundtrip, async {
         .await
         .expect("tensor");
 
-    let broadcast = tensor.broadcast(vec![2, 3].into()).expect("broadcast");
+    let broadcast = tensor
+        .clone()
+        .broadcast(vec![2, 3].into())
+        .expect("broadcast");
 
     assert_eq!(broadcast.shape(), &[2, 3]);
     assert_eq!(
         values(&broadcast, txn.id()).await,
         vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0]
+    );
+
+    let condition = crate::tensor::fixture::dense::<_, f32>(
+        &txn,
+        vec![2, 3],
+        vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0],
+    )
+    .await
+    .unwrap();
+    let otherwise = crate::tensor::fixture::dense::<_, f32>(
+        &txn,
+        vec![2, 3],
+        vec![3.0, 4.0, 5.0, 6.0, 7.0, 8.0],
+    )
+    .await
+    .unwrap();
+    let selected = condition.cond(txn.id(), &tensor, &otherwise).await.unwrap();
+    assert_eq!(selected.shape(), &[2, 3]);
+    assert_eq!(
+        values(&selected, txn.id()).await,
+        vec![3., 1., 5., 2., 7., 2.]
     );
 });
 

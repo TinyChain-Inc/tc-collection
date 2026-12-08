@@ -511,7 +511,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
 
         let _permit = self.try_acquire_write_permit(txn_id, txn_lock::set::Range::All)?;
 
-        let snapshot = self.versions.visible_snapshot(txn_id)?;
+        let snapshot = self.versions.visible_versions(txn_id)?;
         let staged = Box::pin(Delta::create(
             self.schema().clone(),
             self.store.allocate().await?,
@@ -557,7 +557,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
 
         let _permit = self.try_acquire_write_permit(txn_id, txn_lock::set::Range::All)?;
 
-        let snapshot = self.versions.visible_snapshot(txn_id)?;
+        let snapshot = self.versions.visible_versions(txn_id)?;
         let staged = Box::pin(Delta::create(
             self.schema().clone(),
             self.store.allocate().await?,
@@ -737,7 +737,7 @@ impl<Txn: crate::StorageContext> crate::Restore for PersistentTable<Txn> {
 
         let _permit = self.try_acquire_write_permit(id, txn_lock::set::Range::All)?;
 
-        let base = self.versions.committed_snapshot(id)?;
+        let base = self.versions.committed_versions(id)?;
 
         // Build a complete replacement relative to committed state. Excluding
         // the old pending delta lets publication replace it instead of composing

@@ -175,7 +175,7 @@ async fn poisoned_state_fails_closed() {
     assert!(poisoned.is_err());
     assert!(
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
-            || owner.visible_snapshot(tx(10))
+            || owner.visible_versions(tx(10))
         ))
         .is_err()
     );
@@ -218,7 +218,7 @@ async fn interrupted_publication_requires_reopen_and_discards_unaccepted_version
 
     assert!(
         owner
-            .visible_snapshot(tx(11))
+            .visible_versions(tx(11))
             .err()
             .unwrap()
             .requires_recovery()
