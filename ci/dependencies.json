@@ -12,7 +12,7 @@
   {
     "path": "deps/b-tree",
     "repository": "https://github.com/TinyChain-Inc/b-tree.git",
-    "revision": "d45e047d3c1126bcd0e91887bdd75263195c8d97"
+    "revision": "06f0322c1fd62ca704a29410f2f997a3cdeb7ed0"
   },
   {
     "path": "deps/collate",
@@ -32,7 +32,7 @@
   {
     "path": "deps/fensor",
     "repository": "https://github.com/TinyChain-Inc/fensor.git",
-    "revision": "271f5675ee5806b6e2d7f4a12bc57e5e24fdb54e"
+    "revision": "02a84431854b2328fe6c8920ff503e74abf1947f"
   },
   {
     "path": "deps/freqfs",
