@@ -1,0 +1,92 @@
+[
+  {
+    "path": "deps/async-hash",
+    "repository": "https://github.com/TinyChain-Inc/async-hash.git",
+    "revision": "de73933523db6c6b3d2c3d90769166a149a8880c"
+  },
+  {
+    "path": "deps/b-table",
+    "repository": "https://github.com/TinyChain-Inc/b-table.git",
+    "revision": "42fc307da464d98ebf348051fba4609862b8ed1a"
+  },
+  {
+    "path": "deps/b-tree",
+    "repository": "https://github.com/TinyChain-Inc/b-tree.git",
+    "revision": "06f0322c1fd62ca704a29410f2f997a3cdeb7ed0"
+  },
+  {
+    "path": "deps/collate",
+    "repository": "https://github.com/TinyChain-Inc/collate.git",
+    "revision": "e3fc4c0e0698fed8d189425f5985d59f4717f496"
+  },
+  {
+    "path": "deps/destream",
+    "repository": "https://github.com/TinyChain-Inc/destream",
+    "revision": "c220b4bd6e2bc7ed6ef4fd32ae0651b8b72b26ab"
+  },
+  {
+    "path": "deps/destream_json",
+    "repository": "https://github.com/TinyChain-Inc/destream_json",
+    "revision": "efd515d0385bb664f896f726b8619c70939182f8"
+  },
+  {
+    "path": "deps/fensor",
+    "repository": "https://github.com/TinyChain-Inc/fensor.git",
+    "revision": "02a84431854b2328fe6c8920ff503e74abf1947f"
+  },
+  {
+    "path": "deps/freqfs",
+    "repository": "https://github.com/TinyChain-Inc/freqfs.git",
+    "revision": "384a37f15e166306a2e6cd7bd29a11a542f92f5d"
+  },
+  {
+    "path": "deps/ha-ndarray",
+    "repository": "https://github.com/TinyChain-Inc/ha-ndarray.git",
+    "revision": "4c228a84f345b4323ddb00cedfea241fd4e895ad"
+  },
+  {
+    "path": "deps/hr-id",
+    "repository": "https://github.com/TinyChain-Inc/hr-id.git",
+    "revision": "a79919f17aa5dc2574702c8dc8e4437daa7b7fe6"
+  },
+  {
+    "path": "deps/number-general",
+    "repository": "https://github.com/TinyChain-Inc/number-general.git",
+    "revision": "e0719aa6f64e4eb813cfce86d0a942329bcbea95"
+  },
+  {
+    "path": "deps/pathlink",
+    "repository": "https://github.com/TinyChain-Inc/pathlink.git",
+    "revision": "a04aa2f52f8d0875cdd90cedcbfd8ccaa1b2a46d"
+  },
+  {
+    "path": "deps/tbon",
+    "repository": "https://github.com/TinyChain-Inc/tbon",
+    "revision": "b10ba0b31f7caf5ff49710e28c5987bbc456e00e"
+  },
+  {
+    "path": "deps/txfs",
+    "repository": "https://github.com/TinyChain-Inc/txfs.git",
+    "revision": "ac6c2faddfb9c6c54bd65caec6d01e3971c12196"
+  },
+  {
+    "path": "deps/txn_lock",
+    "repository": "https://github.com/TinyChain-Inc/txn_lock.git",
+    "revision": "56b3d43be8085e1d6f1c9df7ac54d84a7012a088"
+  },
+  {
+    "path": "tc-error",
+    "repository": "https://github.com/TinyChain-Inc/tc-error.git",
+    "revision": "28d4cb45bc0d68a628a93715dc65ce52024ab43b"
+  },
+  {
+    "path": "tc-ir",
+    "repository": "https://github.com/TinyChain-Inc/tc-ir.git",
+    "revision": "17e0e6eed3a2ee7e16160edf5530a13fc6204a2b"
+  },
+  {
+    "path": "tc-value",
+    "repository": "https://github.com/TinyChain-Inc/tc-value.git",
+    "revision": "4bb9c9825198d977f4e2315d8fe860f6991464b6"
+  }
+]
