@@ -3,8 +3,8 @@ use futures::{Stream, TryStreamExt};
 use tc_error::{TCError, TCResult};
 use tc_value::Value;
 
-use crate::decode::Rows;
 use super::{BTree, BTreeColumnSchema, BTreeSchema, file::BTreeBase};
+use crate::decode::Rows;
 
 impl<Txn: crate::StorageContext> de::FromStream for BTree<Txn> {
     type Context = Txn;

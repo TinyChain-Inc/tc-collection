@@ -6,8 +6,8 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{Map, Scalar};
 use tc_value::{Value, number_type_path};
 
-use crate::{Collection, CollectionState, StorageContext};
 use super::{AxisRange, Range, Shape as TensorShape, Tensor, schema};
+use crate::{Collection, CollectionState, StorageContext};
 
 // Generate concrete borrowing handlers; argument policy stays at this boundary.
 macro_rules! unary_handler {
