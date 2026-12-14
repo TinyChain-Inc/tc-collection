@@ -1,8 +1,8 @@
 use destream::en::{self, EncodeMap};
 use tc_value::class::NativeClass;
 
-use crate::{BTreeType, TableType, TensorType};
 use super::{CollectionView, RowView};
+use crate::{BTreeType, TableType, TensorType};
 
 impl<'en, S: en::IntoStream<'en> + 'en> en::IntoStream<'en> for RowView<S> {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {

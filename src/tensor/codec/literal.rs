@@ -9,11 +9,11 @@ use number_general::Number;
 use tc_error::TCResult;
 use tc_value::{NumberType, class::NativeClass};
 
-use crate::TensorType;
 use super::{
-    Schema, TensorItem, TensorItems, cast_dense, sparse_axis, sparse_value, take_dense, tensor_size,
-    validate_dtype, wire,
+    Schema, TensorItem, TensorItems, cast_dense, sparse_axis, sparse_value, take_dense,
+    tensor_size, validate_dtype, wire,
 };
+use crate::TensorType;
 
 type Entry = (Vec<u64>, Number);
 

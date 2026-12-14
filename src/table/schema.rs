@@ -12,8 +12,8 @@ use safecast::{CastFrom, TryCastFrom};
 use tc_error::TCError;
 use tc_value::{Value, ValueType};
 
-use crate::btree::StorageConfig;
 use super::stream::Projection;
+use crate::btree::StorageConfig;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Column {

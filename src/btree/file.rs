@@ -22,11 +22,11 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{Transact, TxnId};
 use tc_value::{Value, ValueCollator};
 
+use super::{BTree, schema::BTreeSchema};
 use crate::persistence::{
     NativeDelta, Versions,
     storage::{Allocation, Store},
 };
-use super::{BTree, schema::BTreeSchema};
 
 fn invalid_input_error(message: impl fmt::Display) -> std::io::Error {
     std::io::Error::new(

@@ -7,8 +7,8 @@ use tc_error::{TCResult, bad_request};
 use tc_ir::{Id, Map, Scalar};
 use tc_value::Value;
 
-use crate::{CollectionState, StorageContext};
 use super::Table;
+use crate::{CollectionState, StorageContext};
 use selector::{KeyOrRange, cast_into_range};
 
 mod selector;

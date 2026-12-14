@@ -7,7 +7,7 @@
   {
     "path": "deps/b-table",
     "repository": "https://github.com/TinyChain-Inc/b-table.git",
-    "revision": "42fc307da464d98ebf348051fba4609862b8ed1a"
+    "revision": "35c50bff19d2fe60840a6f6f301b58392d11504d"
   },
   {
     "path": "deps/b-tree",
@@ -22,7 +22,7 @@
   {
     "path": "deps/destream",
     "repository": "https://github.com/TinyChain-Inc/destream",
-    "revision": "c220b4bd6e2bc7ed6ef4fd32ae0651b8b72b26ab"
+    "revision": "ae3ca6a06b7cc0edd0bff1fb147897f9bcc6025c"
   },
   {
     "path": "deps/destream_json",
@@ -32,7 +32,7 @@
   {
     "path": "deps/fensor",
     "repository": "https://github.com/TinyChain-Inc/fensor.git",
-    "revision": "02a84431854b2328fe6c8920ff503e74abf1947f"
+    "revision": "535cc8fa2c924081e854a8924f1a8dbf651978a5"
   },
   {
     "path": "deps/freqfs",
@@ -62,7 +62,7 @@
   {
     "path": "deps/tbon",
     "repository": "https://github.com/TinyChain-Inc/tbon",
-    "revision": "b10ba0b31f7caf5ff49710e28c5987bbc456e00e"
+    "revision": "25f4d0f1f267c8c3ab6ffdb0ec11b7fc12ce49ef"
   },
   {
     "path": "deps/txfs",

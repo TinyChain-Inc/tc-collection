@@ -9,8 +9,8 @@ use get_size::GetSize;
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, TxnId};
 
-use crate::CollectionFile;
 use super::Version;
+use crate::CollectionFile;
 
 const BASE: &str = "base";
 const VERSIONS: &str = "versions";

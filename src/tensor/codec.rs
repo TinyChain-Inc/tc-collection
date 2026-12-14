@@ -5,16 +5,16 @@ use safecast::CastFrom;
 use tc_error::{TCError, TCResult};
 use tc_value::{NumberType, Value, ValueType};
 
-use crate::{
-    StorageContext,
-    decode::{Rows, require_field},
-};
 use super::{
     Shape, Tensor, TensorAccess, TensorBase, TensorSchema, checked_value,
     schema::{
         MAX_TENSOR_METADATA_RANK, complex_value, dimension, sparse_axis, tensor_size,
         validate_dtype,
     },
+};
+use crate::{
+    StorageContext,
+    decode::{Rows, require_field},
 };
 
 mod items;

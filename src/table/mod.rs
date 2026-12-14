@@ -104,11 +104,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         self.slice(Range::default(), columns, reverse)
     }
 
-    async fn read_row(
-        &self,
-        txn_id: TxnId,
-        key: &[Value],
-    ) -> TCResult<Option<Row<Value>>> {
+    async fn read_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<Option<Row<Value>>> {
         match self {
             Self::File(table) => table.read_row(txn_id, key).await,
             Self::Slice(table) => table.read_row(txn_id, key).await,
@@ -186,12 +182,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         }
     }
 
-    async fn update(
-        &self,
-        txn: &Txn,
-        range: Range<Id, Value>,
-        values: Map<Value>,
-    ) -> TCResult<()> {
+    async fn update(&self, txn: &Txn, range: Range<Id, Value>, values: Map<Value>) -> TCResult<()> {
         match self {
             Self::File(table) => table.update(txn, range, values).await,
             _ => Err(TCError::bad_request("cannot update a read-only Table view")),
