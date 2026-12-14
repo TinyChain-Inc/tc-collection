@@ -3,14 +3,11 @@
 use number_general::Number;
 use pathlink::PathSegment;
 use tc_error::{TCError, TCResult};
-use tc_ir::Map;
-use tc_value::{NumberType, Value, number_type_path};
+use tc_ir::{Map, Scalar};
+use tc_value::{Value, number_type_path};
 
-use super::{
-    AxisRange, Range, Shape as TensorShape, Tensor, TensorAccess, TensorBase, TensorSchema,
-    checked_value,
-};
 use crate::{Collection, CollectionState, StorageContext};
+use super::{AxisRange, Range, Shape as TensorShape, Tensor, schema};
 
 // Generate concrete borrowing handlers; argument policy stays at this boundary.
 macro_rules! unary_handler {
@@ -42,10 +39,6 @@ mod reduce;
 mod transform;
 
 struct Root<'a, Txn: StorageContext>(&'a Tensor<Txn>);
-struct Dtype<'a, Txn: StorageContext>(&'a Tensor<Txn>);
-struct Shape<'a, Txn: StorageContext>(&'a Tensor<Txn>);
-struct Size<'a, Txn: StorageContext>(&'a Tensor<Txn>);
-struct Ndim<'a, Txn: StorageContext>(&'a Tensor<Txn>);
 
 macro_rules! tensor_routes {
     (
@@ -196,7 +189,7 @@ fn shape<S: CollectionState>(state: S) -> TCResult<TensorShape> {
         .into_tuple()?
         .into_iter()
         .map(|value| match value.into_value()? {
-            Value::Number(number) => super::schema::dimension(number),
+            Value::Number(number) => schema::dimension(number),
             _ => Err(TCError::bad_request("expected a Tensor dimension")),
         })
         .collect()
@@ -205,7 +198,7 @@ fn shape<S: CollectionState>(state: S) -> TCResult<TensorShape> {
 fn axes<S: CollectionState>(state: S) -> TCResult<Vec<usize>> {
     if let Some(number) = state.as_number() {
         return Ok(vec![
-            usize::try_from(super::schema::dimension(number)?).map_err(TCError::bad_request)?,
+            usize::try_from(schema::dimension(number)?).map_err(TCError::bad_request)?,
         ]);
     }
 
@@ -215,16 +208,35 @@ fn axes<S: CollectionState>(state: S) -> TCResult<Vec<usize>> {
         .collect()
 }
 
+fn axis_bound(number: Number, dim: u64) -> TCResult<u64> {
+    let bound = match number {
+        Number::Int(value) if i64::from(value) < 0 => {
+            dim.checked_sub(i64::from(value).unsigned_abs())
+        }
+        _ => Some(schema::dimension(number)?),
+    };
+
+    bound
+        .filter(|&bound| bound <= dim)
+        .ok_or_else(|| TCError::bad_request("Tensor axis bound out of range"))
+}
+
 fn range<S: CollectionState>(state: S, shape: &[u64]) -> TCResult<Range> {
     if state.is_none() {
         return Ok(shape.iter().map(|&dim| AxisRange::In(0, dim, 1)).collect());
     }
 
-    let values = state.into_tuple()?;
-    if values.len() != shape.len() {
+    let mut values = if state.as_number().is_some() {
+        vec![state]
+    } else {
+        state.into_tuple()?
+    };
+
+    if values.len() > shape.len() {
         return Err(TCError::bad_request("Tensor selection rank mismatch"));
     }
 
+    values.resize_with(shape.len(), || Value::None.into());
     values
         .into_iter()
         .zip(shape)
@@ -234,7 +246,7 @@ fn range<S: CollectionState>(state: S, shape: &[u64]) -> TCResult<Range> {
             }
 
             if let Some(number) = value.as_number() {
-                let coord = super::schema::dimension(number)?;
+                let coord = axis_bound(number, dim)?;
                 if coord >= dim {
                     return Err(TCError::bad_request("Tensor coordinate out of bounds"));
                 }
@@ -247,21 +259,63 @@ fn range<S: CollectionState>(state: S, shape: &[u64]) -> TCResult<Range> {
                 return Err(TCError::bad_request("expected [start, stop, step]"));
             }
 
-            let mut numbers = fields.into_iter().map(|value| match value.into_value()? {
-                Value::Number(number) => super::schema::dimension(number),
-                _ => Err(TCError::bad_request("expected unsigned range component")),
-            });
+            let mut fields = fields.into_iter();
+            let endpoint = |value: S| match value.into_value()? {
+                Value::None => Ok(None),
+                Value::Number(number) => axis_bound(number, dim).map(Some),
+                _ => Err(TCError::bad_request(
+                    "expected an integer Tensor range endpoint",
+                )),
+            };
 
-            let start = numbers.next().expect("nonempty")?;
-            let stop = numbers.next().transpose()?.unwrap_or(dim);
-            let step = numbers.next().transpose()?.unwrap_or(1);
-            if step == 0 || start > stop || stop > dim {
+            let start = endpoint(fields.next().expect("nonempty"))?.unwrap_or(0);
+            let stop = fields
+                .next()
+                .map(endpoint)
+                .transpose()?
+                .flatten()
+                .unwrap_or(dim);
+
+            let step = match fields.next().map(S::into_value).transpose()? {
+                None | Some(Value::None) => 1,
+                Some(Value::Number(number)) => schema::dimension(number)?,
+                _ => {
+                    return Err(TCError::bad_request(
+                        "expected an integer Tensor range step",
+                    ));
+                }
+            };
+
+            if step == 0 || start > stop {
                 return Err(TCError::bad_request("invalid Tensor range"));
             }
 
             Ok(AxisRange::In(start, stop, step))
         })
         .collect()
+}
+
+fn point_coord(range: &[AxisRange]) -> Option<TensorShape> {
+    range
+        .iter()
+        .map(|axis| match axis {
+            AxisRange::At(coord) => Some(*coord),
+            _ => None,
+        })
+        .collect()
+}
+
+async fn assign_scalar<Txn: StorageContext>(
+    tensor: &Tensor<Txn>,
+    txn: &Txn,
+    range: Range,
+    number: Number,
+) -> TCResult<()> {
+    if let Some(coord) = point_coord(&range) {
+        tensor.write_value(txn, &coord, number).await
+    } else {
+        tensor.fill_range(txn, range, number).await
+    }
 }
 
 impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
@@ -279,15 +333,7 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
                 }
 
                 let range = range(key, self.0.shape())?;
-                if range.iter().all(|axis| matches!(axis, AxisRange::At(_))) {
-                    let coord: Vec<u64> = range
-                        .iter()
-                        .map(|axis| match axis {
-                            AxisRange::At(coord) => *coord,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-
+                if let Some(coord) = point_coord(&range) {
                     return Ok(S::from(Value::Number(
                         self.0.read_value(txn.id(), &coord).await?,
                     )));
@@ -306,19 +352,7 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
             Box::pin(async move {
                 let range = range(S::from(key), self.0.shape())?;
                 if let Some(number) = value.as_number() {
-                    if range.iter().all(|axis| matches!(axis, AxisRange::At(_))) {
-                        let coord: Vec<u64> = range
-                            .iter()
-                            .map(|axis| match axis {
-                                AxisRange::At(coord) => *coord,
-                                _ => unreachable!(),
-                            })
-                            .collect();
-
-                        return self.0.write_value(txn, &coord, number).await;
-                    }
-
-                    return self.0.fill_range(txn, range, number).await;
+                    return assign_scalar(self.0, txn, range, number).await;
                 }
 
                 self.0
@@ -335,91 +369,48 @@ impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, 
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
                 let range = range(S::from(key), self.0.shape())?;
-                if range.iter().all(|axis| matches!(axis, AxisRange::At(_))) {
-                    let coord: Vec<u64> = range
-                        .iter()
-                        .map(|axis| match axis {
-                            AxisRange::At(coord) => *coord,
-                            _ => unreachable!(),
-                        })
-                        .collect();
-
-                    self.0.write_value(txn, &coord, Number::from(0u8)).await
-                } else {
-                    self.0.fill_range(txn, range, Number::from(0u8)).await
-                }
+                assign_scalar(self.0, txn, range, Number::from(0u8)).await
             })
         }))
     }
 }
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Dtype<'a, Txn>
-{
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, params| {
-            Box::pin(async move {
-                let _ = (txn, params);
-                Ok(S::from(Value::String(
-                    number_type_path(&self.0.number_type()).to_string(),
-                )))
-            })
-        }))
-    }
+macro_rules! metadata_handler {
+    ($handler:ident, |$tensor:ident| $value:expr) => {
+        struct $handler<'a, Txn: StorageContext>(&'a Tensor<Txn>);
+
+        impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
+            for $handler<'a, Txn>
+        {
+            fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
+            where
+                'txn: 'a,
+            {
+                Some(Box::new(move |_, key| {
+                    Box::pin(async move {
+                        if !matches!(key, Scalar::Value(Value::None)) {
+                            return Err(TCError::bad_request("Tensor metadata expects a null key"));
+                        }
+
+                        let $tensor = self.0;
+                        Ok(S::from($value))
+                    })
+                }))
+            }
+        }
+    };
 }
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Shape<'a, Txn>
-{
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, params| {
-            Box::pin(async move {
-                let _ = (txn, params);
-                Ok(S::from(Value::Tuple(
-                    self.0.shape().iter().copied().map(Value::from).collect(),
-                )))
-            })
-        }))
-    }
-}
+metadata_handler!(Dtype, |tensor| Value::String(
+    number_type_path(&tensor.number_type()).to_string()
+));
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Size<'a, Txn>
-{
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, params| {
-            Box::pin(async move {
-                let _ = (txn, params);
-                Ok(S::from(Value::from(self.0.size()?)))
-            })
-        }))
-    }
-}
+metadata_handler!(Shape, |tensor| Scalar::Tuple(
+    tensor.shape().iter().copied().map(Scalar::from).collect()
+));
 
-impl<'a, S: CollectionState<Txn = Txn>, Txn: StorageContext> tc_ir::Handler<'a, S>
-    for Ndim<'a, Txn>
-{
-    fn post<'txn>(self: Box<Self>) -> Option<tc_ir::PostHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, params| {
-            Box::pin(async move {
-                let _ = (txn, params);
-                Ok(S::from(Value::from(self.0.shape().len() as u64)))
-            })
-        }))
-    }
-}
+metadata_handler!(Size, |tensor| Value::from(tensor.size()?));
+metadata_handler!(Ndim, |tensor| Value::from(tensor.shape().len() as u64));
 
 impl<Txn: StorageContext> Tensor<Txn> {
     /// Construct a fresh Tensor from its native literal arguments.
@@ -429,54 +420,62 @@ impl<Txn: StorageContext> Tensor<Txn> {
         values: S,
     ) -> TCResult<Self> {
         let fields = key.into_tuple()?;
-        if fields.len() != 2 {
+        if !(2..=3).contains(&fields.len()) {
             return Err(TCError::bad_request(
-                "Tensor literal key must be [dtype, shape]",
+                "Tensor literal key requires dtype, shape, and optional sparse axis",
             ));
         }
 
         let mut fields = fields.into_iter();
-        let dtype = super::schema::dtype(fields.next().expect("literal arity").into_value()?)?;
+        let dtype = schema::dtype(fields.next().expect("literal arity").into_value()?)?;
         let dimensions = shape(fields.next().expect("literal arity"))?;
+        let axis = fields
+            .next()
+            .map(|axis| -> TCResult<_> {
+                let Value::Number(axis) = axis.into_value()? else {
+                    return Err(TCError::bad_request("expected a sparse axis"));
+                };
+
+                usize::try_from(schema::dimension(axis)?).map_err(TCError::bad_request)
+            })
+            .transpose()?;
+
         let mut values = values.into_tuple()?.into_iter();
         let count = values.len() as u64;
         let first = values.next().map(S::into_value).transpose()?;
-        let sparse = first.as_ref().is_none_or(|value| {
-            matches!(value, Value::Tuple(pair) if matches!(pair.first(), Some(Value::Tuple(_))))
-        });
-
-        let schema = TensorSchema::logical(dtype, dimensions, sparse)?;
-        if !sparse && count != schema.native().shape().iter().product::<u64>() {
-            return Err(TCError::bad_request(
-                "Tensor literal value count differs from shape",
-            ));
-        }
+        let sparse = axis.is_some()
+            || (!dimensions.is_empty() && first.as_ref().is_none_or(|value| {
+                matches!(value, Value::Tuple(pair) if matches!(pair.first(), Some(Value::Tuple(_))))
+            }));
 
         let values = first.into_iter().map(S::from).chain(values);
-        Ok(dtype_factory!(schema.dtype(), T => {
-            if sparse {
-                let entries = futures::stream::iter(values.map(|value| {
-                    let fields = value.into_tuple()?;
-                    if fields.len() != 2 {
-                        return Err(TCError::bad_request("expected sparse [coordinate, value]"));
-                    }
+        if sparse {
+            let axis = schema::sparse_axis(&dimensions, axis)?;
+            let entries = futures::stream::iter(values.map(|value| {
+                let fields = value.into_tuple()?;
+                if fields.len() != 2 {
+                    return Err(TCError::bad_request("expected sparse [coordinate, value]"));
+                }
 
-                    let mut fields = fields.into_iter();
-                    let coord = shape(fields.next().expect("sparse entry arity"))?;
-                    let value = fields.next().expect("sparse entry arity").into_value()?;
-                    Ok((coord.into_vec(), checked_value::<T>(literal_number(value)?)?))
-                }));
+                let mut fields = fields.into_iter();
+                let coord = shape(fields.next().expect("sparse entry arity"))?;
+                let value = fields.next().expect("sparse entry arity").into_value()?;
+                Ok((coord.into_vec(), literal_number(value)?))
+            }));
 
-                TensorBase::<Txn, T>::from_sparse_entries(txn, schema, entries).await?
-            } else {
-                let values = futures::stream::iter(values.map(|value| {
-                    let number = literal_number(value.into_value()?)?;
-                    checked_value::<T>(number)
-                }));
-
-                TensorBase::<Txn, T>::from_values(txn, schema, values).await?
+            Self::from_sparse(txn, dtype, dimensions, axis, entries).await
+        } else {
+            if count != schema::tensor_size(&dimensions)? {
+                return Err(TCError::bad_request(
+                    "Tensor literal value count differs from shape",
+                ));
             }
-        }, dtype => return Err(TCError::bad_request(format!("unsupported Tensor dtype {dtype}")))))
+
+            let values =
+                futures::stream::iter(values.map(|value| literal_number(value.into_value()?)));
+
+            Self::from_dense(txn, dtype, dimensions, values).await
+        }
     }
 }
 
@@ -485,7 +484,7 @@ fn literal_number(value: Value) -> TCResult<Number> {
         Value::Number(number) => return Ok(number),
         Value::Tuple(pair) => {
             if let [Value::Number(re), Value::Number(im)] = pair.as_slice() {
-                return super::complex_value(*re, *im);
+                return schema::complex_value(*re, *im);
             }
         }
         _ => {}

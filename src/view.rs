@@ -1,32 +1,34 @@
-use futures::StreamExt;
-use futures::stream::BoxStream;
+use futures::{StreamExt, stream::BoxStream};
 use tc_error::{TCError, TCResult};
 use tc_ir::IntoView;
 use tc_value::Value;
 
-use crate::Collection;
-use crate::btree::{BTree, BTreeColumnSchema, Keys};
-use crate::table::{Table, TableSchema};
-use crate::tensor::TensorView as NativeTensorView;
+use crate::{
+    Collection,
+    btree::{BTree, BTreeSchema},
+    table::{Table, TableSchema},
+    tensor::TensorView as NativeTensorView,
+};
 
 mod encode;
 
-/// A transaction-consistent BTree representation prepared for terminal projection.
-pub struct BTreeView {
-    schema: Vec<BTreeColumnSchema>,
-    keys: Keys,
+/// A fresh, transaction-consistent view of a collection's schema and logical rows.
+pub struct RowView<S> {
+    schema: S,
+    rows: BoxStream<'static, TCResult<Value>>,
 }
 
-/// A transaction-consistent Table representation prepared for terminal projection.
-pub struct TableView {
-    schema: TableSchema,
-    rows: BoxStream<'static, TCResult<Value>>,
+impl<S> RowView<S> {
+    /// Stream the logical rows while retaining the view's read guards.
+    pub fn into_rows(self) -> BoxStream<'static, TCResult<Value>> {
+        self.rows
+    }
 }
 
 /// The terminal view of a collection. Route execution returns `Collection`, not this type.
 pub enum CollectionView {
-    BTree(BTreeView),
-    Table(TableView),
+    BTree(RowView<BTreeSchema>),
+    Table(RowView<TableSchema>),
     Tensor(NativeTensorView),
 }
 
@@ -49,31 +51,41 @@ where
 impl<Txn: crate::StorageContext> IntoView for BTree<Txn> {
     type Txn = Txn;
 
-    type View = BTreeView;
+    type View = RowView<BTreeSchema>;
 
-    async fn into_view(self, txn: Txn) -> tc_error::TCResult<Self::View> {
+    async fn into_view(self, txn: Txn) -> TCResult<Self::View> {
+        let schema = self.schema().clone();
+        let unary = schema.columns().len() == 1;
         let keys = self
             .keys(txn.id())
             .await
             .map_err(|error| txn.storage_error(error))?;
 
-        let keys = keys.map_stream(|stream| {
-            stream
-                .map(move |row| row.map_err(|error| txn.storage_error(error)))
-                .boxed()
-        });
+        let rows = keys
+            .map_stream(|stream| {
+                stream
+                    .map(move |row| {
+                        row.map(|mut key| {
+                            if unary {
+                                key.pop().expect("validated unary BTree row")
+                            } else {
+                                Value::Tuple(key)
+                            }
+                        })
+                        .map_err(|error| txn.storage_error(error))
+                    })
+                    .boxed()
+            })
+            .boxed();
 
-        Ok(BTreeView {
-            schema: self.schema().columns().to_vec(),
-            keys,
-        })
+        Ok(RowView { schema, rows })
     }
 }
 
 impl<Txn: crate::StorageContext> IntoView for Table<Txn> {
     type Txn = Txn;
 
-    type View = TableView;
+    type View = RowView<TableSchema>;
 
     async fn into_view(self, txn: Txn) -> TCResult<Self::View> {
         let schema = self.schema().clone();
@@ -88,7 +100,7 @@ impl<Txn: crate::StorageContext> IntoView for Table<Txn> {
             })
             .boxed();
 
-        Ok(TableView { schema, rows })
+        Ok(RowView { schema, rows })
     }
 }
 

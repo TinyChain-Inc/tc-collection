@@ -5,25 +5,28 @@
 //! committed versions through its transaction ID and its own pending delta.
 //! Native trees hold payloads; the version-state lock only protects versions
 //! and decisions. See TRANSACTIONAL_COLLECTION_CONTRACT.md for caller obligations.
-use std::cmp::Ordering;
-use std::fmt;
-use std::marker::PhantomData;
-use std::ops::{Bound, RangeBounds};
-use std::sync::Arc;
+
+use std::{
+    cmp::Ordering,
+    fmt,
+    marker::PhantomData,
+    ops::{Bound, RangeBounds},
+    sync::Arc,
+};
 
 use b_tree::{BTreeLock, Range, Schema};
 use collate::{Collate, OverlapsValue};
 use freqfs::DirLock;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Transact, TxnId};
 use tc_value::{Value, ValueCollator};
 
-use super::BTree;
-use super::schema::BTreeSchema;
-use crate::persistence::storage::{Allocation, Store};
-use crate::persistence::{NativeDelta, Versions};
+use crate::persistence::{
+    NativeDelta, Versions,
+    storage::{Allocation, Store},
+};
+use super::{BTree, schema::BTreeSchema};
 
 fn invalid_input_error(message: impl fmt::Display) -> std::io::Error {
     std::io::Error::new(
@@ -414,24 +417,14 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
         }
     }
 
-    pub(super) async fn load_literal_row(&self, row: Value) -> std::io::Result<()> {
-        let arity = self.schema().columns().len();
-        let key = if arity == 1 {
-            vec![row]
-        } else {
-            match row {
-                Value::Tuple(values) if values.len() == arity => values,
-                value => {
-                    return Err(invalid_input_error(format!(
-                        "BTree key must be a tuple of length {arity} but got {value:?}"
-                    )));
-                }
-            }
+    pub(super) async fn load_literal_row(&self, mut row: Value) -> std::io::Result<()> {
+        let columns = self.schema().columns();
+        super::schema::normalize_row(columns, &mut row).map_err(invalid_input_error)?;
+        let key = match (columns.len(), row) {
+            (1, value) => vec![value],
+            (_, Value::Tuple(values)) => values,
+            _ => unreachable!("validated composite BTree key"),
         };
-
-        self.schema()
-            .validate_key(&key)
-            .map_err(invalid_input_error)?;
 
         insert_key(&self.canonical, key).await
     }

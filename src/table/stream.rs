@@ -13,7 +13,7 @@ use tc_value::Value;
 
 use super::schema::TableSchema;
 
-pub(crate) type RowStream = BoxStream<'static, Result<Row<Value>, std::io::Error>>;
+pub(super) type RowStream = BoxStream<'static, Result<Row<Value>, std::io::Error>>;
 
 /// Immutable field positions and final occurrences, prepared before row polling.
 #[derive(Clone, Debug)]

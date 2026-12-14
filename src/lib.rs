@@ -14,21 +14,24 @@ pub mod route;
 pub mod table;
 pub mod tensor;
 
+pub use fensor::TensorMetadata;
+#[cfg(feature = "complex")]
+pub use fensor::complex::{Complex32 as TensorComplex32, Complex64 as TensorComplex64};
 use freqfs::DirLock;
 use tc_error::{TCError, TCResult};
 use tc_ir::Transaction;
 
-pub use fensor::TensorMetadata;
-#[cfg(feature = "complex")]
-pub use fensor::complex::{Complex32 as TensorComplex32, Complex64 as TensorComplex64};
-
+pub use btree::BTreeColumnSchema;
 pub use class::{BTreeType, CollectionType, TableType, TensorType};
 pub use collection::Collection;
-pub use decode::decode_collection;
+pub use decode::{RowReader, decode_collection, encode_payload};
 pub use persistence::storage::CollectionMetadata;
 pub use persistent_file::{CollectionFile, CollectionNode, PersistentFile};
 pub use route::CollectionState;
 pub use table::Table;
+pub use tensor::{
+    TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder,
+};
 pub use view::CollectionView;
 
 /// Host-local allocation for fresh literals and independent transaction-local values.
@@ -99,7 +102,6 @@ mod test;
 #[cfg(all(test, feature = "benchmarks"))]
 #[path = "../tests/benchmark/persistence.rs"]
 mod persistence_benchmark;
-
 #[cfg(all(test, feature = "benchmarks"))]
 #[path = "../tests/benchmark/tensor.rs"]
 mod tensor_benchmark;

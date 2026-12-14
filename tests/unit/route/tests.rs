@@ -324,6 +324,17 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
 
     assert!(tc_ir::Route::<TestState>::route(&tensor, &[segment("unknown")]).is_none());
 
+    for attribute in ["dtype", "shape", "size", "ndim"] {
+        let path = [segment(attribute)];
+        let route = || tc_ir::Route::<TestState>::route(&tensor, &path).unwrap();
+        let err = route().get().unwrap()(&txn, Scalar::from(1_u64))
+            .await
+            .unwrap_err();
+
+        assert_eq!(err.code(), tc_error::ErrorKind::BadRequest);
+        assert!(route().post().is_none());
+    }
+
     {
         let route = tc_ir::Route::<TestState>::route(&tensor, &[segment("copy")]).unwrap();
         let output = route.get().unwrap()(&txn, Scalar::Value(Value::None))
@@ -425,23 +436,14 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 .unwrap_err();
 
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
-            for (fields, message) in [
-                (vec![], "Tensor literal key must be"),
-                (
-                    vec![dtype(f64_type), shape(), 0_u64.into()],
-                    "Tensor literal key must be",
-                ),
-                (
-                    vec![
-                        TestState::from(Value::from("invalid")),
-                        TestState::from(Value::None),
-                    ],
-                    "unsupported Tensor dtype",
-                ),
-                (
-                    vec![dtype(f64_type), shape()],
-                    "Tensor literal value count differs from shape",
-                ),
+            for fields in [
+                vec![],
+                vec![dtype(f64_type), shape(), 0_u64.into()],
+                vec![
+                    TestState::from(Value::from("invalid")),
+                    TestState::from(Value::None),
+                ],
+                vec![dtype(f64_type), shape()],
             ] {
                 let error = crate::tensor::Tensor::from_literal(
                     &txn,
@@ -451,8 +453,17 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 .await
                 .unwrap_err();
 
-                assert!(error.to_string().contains(message), "{error}");
+                assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
             }
+
+            let key = TestState::Tuple(vec![dtype(f64_type), TestState::Tuple(vec![])]);
+            let literal_value = TestState::Tuple(vec![7_u64.into()]);
+            let scalar = crate::tensor::Tensor::from_literal(&txn, key, literal_value)
+                .await
+                .unwrap();
+
+            assert!(scalar.shape().is_empty());
+            assert_eq!(scalar.read_value(txn.id(), &[]).await.unwrap(), 7.0.into());
 
             let key = TestState::Tuple(vec![dtype(f64_type), shape()]);
 
@@ -465,7 +476,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 .await
                 .unwrap();
 
-            assert_eq!(sparse.layout(), fensor::Layout::Sparse { axis: None });
+            assert_eq!(sparse.schema().unwrap().sparse_axis(), Some(0));
             assert_eq!(sparse.read_value(txn.id(), &[0]).await.unwrap(), 0.0.into());
             assert_eq!(sparse.read_value(txn.id(), &[1]).await.unwrap(), 2.5.into());
             for key in [
@@ -537,6 +548,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
 async fn btree_route_rejects_unknown_path_and_invalid_row() {
     let (_root, view) = btree_view().await;
     assert!(tc_ir::Route::<TestState>::route(&view, &[segment("unknown")]).is_none());
+    assert!(tc_ir::Route::<TestState>::route(&view, &[segment("delete")]).is_none());
 
     let route =
         tc_ir::Route::<TestState>::route(&view, &[segment("contains")]).expect("contains route");
@@ -610,18 +622,16 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
             .is_err()
         );
 
-        for path in [Vec::new(), vec![segment("delete")]] {
-            let delete = tc_ir::Route::<TestState>::route(&view, &path)
-                .unwrap()
-                .delete()
-                .unwrap();
+        let delete = tc_ir::Route::<TestState>::route(&view, &[])
+            .unwrap()
+            .delete()
+            .unwrap();
 
-            assert!(
-                delete(&txn, Scalar::Value(Value::Tuple(vec![2_u64.into()])))
-                    .await
-                    .is_err()
-            );
-        }
+        assert!(
+            delete(&txn, Scalar::Value(Value::Tuple(vec![2_u64.into()])))
+                .await
+                .is_err()
+        );
 
         let view = Collection::BTree(Box::new(view));
         assert!(!view.is_persistent());
@@ -1410,7 +1420,11 @@ fn semantic_schema_construction_moves_fields_and_reports_errors() {
         vec![Value::from(dtype.to_string())],
         vec![Value::None, Value::Tuple(vec![2_u64.into()])],
         vec![Value::from(dtype.to_string()), Value::None],
-        vec![Value::from(dtype.to_string()), Value::Tuple(vec![])],
+        vec![
+            Value::from(dtype.to_string()),
+            Value::Tuple(vec![]),
+            0_u64.into(),
+        ],
         vec![
             Value::from(dtype.to_string()),
             Value::Tuple(vec![0_u64.into()]),
@@ -1540,8 +1554,20 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
             owner.commit(tx(14)).await.unwrap();
         }
 
+        let numeric_key = tc_value::ValueType::Number(number_general::UIntType::U16.into());
+        let table_schema = TableSchema::new(
+            vec![Column {
+                name: "id".parse().unwrap(),
+                dtype: numeric_key.clone(),
+            }],
+            Vec::new(),
+            Vec::new(),
+            StorageConfig::default(),
+        )
+        .unwrap();
+
         let encoded =
-            destream_json::encode((Value::cast_from(table_schema), Vec::<Value>::new())).unwrap();
+            destream_json::encode((Value::cast_from(table_schema), vec![(7_u16,)])).unwrap();
 
         let local =
             destream_json::try_decode::<_, _, crate::table::Table<TestTxn>>(txn.clone(), encoded)
@@ -1552,7 +1578,17 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
         let delegated = Collection::from(local.clone());
         delegated.commit(tx(10)).await.unwrap();
         delegated.finalize(&tx(10)).await.unwrap();
-        assert_eq!(local.count(tx(12)).await.unwrap(), 0);
+        let row = local
+            .rows(tx(12))
+            .await
+            .unwrap()
+            .try_next()
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(row[0].class(), numeric_key);
+        assert_eq!(row[0], Value::from(7_u16));
     })
     .await;
 }

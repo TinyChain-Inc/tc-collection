@@ -2,46 +2,46 @@
 
 use std::fmt;
 
+use async_hash::{Sha256, hash_try_stream};
 use fensor::Layout;
 pub use fensor::{Axes, AxisRange, Range, Shape};
 use freqfs::DirLock;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream, stream::BoxStream};
 use number_general::{DType, Number, NumberClass};
 use safecast::{CastFrom, CastInto};
 use tc_error::{TCError, TCResult};
-use tc_ir::{Transact, TxnId};
+use tc_ir::{Sha256Hash, Transact, TxnId};
 use tc_value::NumberType;
 
 use crate::StorageContext;
 pub use access::TensorAccess;
+pub use codec::{
+    TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder,
+    TensorView,
+};
 pub(crate) use schema::MAX_TENSOR_METADATA_RANK;
 pub use schema::TensorSchema;
 use storage::TensorBase;
-pub use view::TensorView;
 
 pub type SparseElements = BoxStream<'static, TCResult<(Vec<u64>, Number)>>;
+
+fn elements_from_blocks<T: Into<Number> + Send + 'static>(
+    blocks: impl Stream<Item = TCResult<Vec<T>>> + Send + 'static,
+) -> BoxStream<'static, TCResult<Number>> {
+    let elements = blocks
+        .map_ok(|block| stream::iter(block.into_iter().map(|value| Ok(value.into()))))
+        .try_flatten()
+        .boxed();
+
+    // Release any source leases on the first error or at exhaustion.
+    crate::stream::GuardedStream::new(elements, ()).boxed()
+}
 
 fn checked_value<T: DType + CastFrom<Number>>(value: Number) -> TCResult<T> {
     T::dtype()
         .try_cast(value)
         .map(CastInto::cast_into)
         .map_err(TCError::bad_request)
-}
-
-fn complex_value(re: Number, im: Number) -> TCResult<Number> {
-    let component = |number| {
-        if !matches!(number, Number::Float(_) | Number::Int(_) | Number::UInt(_)) {
-            return Err(TCError::bad_request("expected a real Tensor component"));
-        }
-
-        number_general::FloatType::F64
-            .try_cast(number)
-            .map(f64::from)
-            .map_err(TCError::bad_request)
-    };
-
-    Ok(Number::from([component(re)?, component(im)?]))
 }
 
 #[macro_use]
@@ -89,7 +89,28 @@ impl<Txn: StorageContext> fmt::Debug for Tensor<Txn> {
 }
 
 impl<Txn: StorageContext> Tensor<Txn> {
-    pub(crate) async fn hash_contents(&self, id: TxnId) -> TCResult<tc_ir::Sha256Hash> {
+    /// Retain the source transaction's readable expression for an admitted
+    /// consumer transaction. The result owns the source snapshot and is read-only.
+    pub async fn retain_read(&self, source: &Txn, consumer: &Txn) -> TCResult<Self> {
+        Ok(dispatch!(@wrap self, value => TensorAccess::computed(
+            value.expression(source.id()).await?,
+            consumer.id(),
+        )))
+    }
+
+    pub(crate) async fn hash_semantic(&self, id: TxnId) -> TCResult<(TensorSchema, Sha256Hash)> {
+        let schema = self.schema()?;
+        if schema.is_sparse() {
+            let elements = self.sparse_elements(id).await?;
+            let contents = hash_try_stream::<Sha256, _, _, _>(elements).await?;
+            Ok((schema.into_default_sparse(), contents))
+        } else {
+            let contents = Box::pin(self.hash_contents(id)).await?;
+            Ok((schema, contents))
+        }
+    }
+
+    pub(crate) async fn hash_contents(&self, id: TxnId) -> TCResult<Sha256Hash> {
         dispatch!(self, value => hash::blocks(value.expression(id).await?.into_blocks()?).await)
     }
 
@@ -97,7 +118,7 @@ impl<Txn: StorageContext> Tensor<Txn> {
         dispatch!(self, value => value.shape())
     }
 
-    pub(crate) fn layout(&self) -> Layout {
+    fn layout(&self) -> Layout {
         dispatch!(self, value => value.layout())
     }
 
@@ -175,13 +196,12 @@ impl<Txn: StorageContext> Tensor<Txn> {
     }
 
     pub async fn elements(&self, id: TxnId) -> TCResult<BoxStream<'static, TCResult<Number>>> {
-        let stream = dispatch!(self, value => value.expression(id).await?.into_blocks()?
-            .map(|batch| batch.map(|values| futures::stream::iter(
-                values.into_iter().map(|value| Ok::<_, TCError>(Number::from(value)))
-            )).map_err(TCError::from)).try_flatten().boxed());
+        let elements = dispatch!(self, value => {
+            let blocks = value.expression(id).await?.into_blocks()?;
+            elements_from_blocks(blocks.map_err(TCError::from))
+        });
 
-        // The source owns its leases; termination must release it before outer drop.
-        Ok(crate::stream::GuardedStream::new(stream, ()).boxed())
+        Ok(elements)
     }
 
     /// Ordered nonzero values, using occupied blocks when the geometry permits.
@@ -253,10 +273,9 @@ mod base;
 mod codec;
 mod hash;
 mod ops;
-pub(crate) mod route;
+mod route;
 mod schema;
 mod storage;
-mod view;
 
 impl<Txn: crate::StorageContext> crate::CopyFrom<&Tensor<Txn>> for Tensor<Txn> {
     type Txn = Txn;

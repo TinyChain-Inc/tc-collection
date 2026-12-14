@@ -10,6 +10,7 @@ use tc_error::{TCError, TCResult};
 use tc_ir::{Id, TxnId};
 
 use crate::CollectionFile;
+use super::Version;
 
 const BASE: &str = "base";
 const VERSIONS: &str = "versions";
@@ -25,24 +26,6 @@ pub struct CollectionMetadata(Record);
 enum Record {
     Root(Option<TxnId>, Vec<Version>),
     Commit(Version),
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct Version {
-    /// The transaction in a receipt, or the last transaction covered by a run.
-    pub(super) through: TxnId,
-    pub(super) id: Id,
-    pub(super) units: u64,
-}
-
-impl Version {
-    pub(super) fn check_units(&self, units: u64) -> TCResult<()> {
-        if units == self.units {
-            Ok(())
-        } else {
-            Err(freqfs::IntegrityError::invalid_data("native version size mismatch").into())
-        }
-    }
 }
 
 impl CollectionMetadata {

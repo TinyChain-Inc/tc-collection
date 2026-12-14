@@ -996,11 +996,19 @@ where
         source: TensorAccess<Txn, T>,
     ) -> TCResult<()> {
         let selection = self.geometry().write_selection(selection)?;
-        if selection.size() == 0 || selection.shape() != source.shape() {
+        if selection.size() == 0 {
             return Err(TCError::bad_request(
-                "Tensor assignment requires a nonempty selection and matching shapes",
+                "Tensor assignment requires a nonempty selection",
             ));
         }
+
+        // Keep the accepted source compact for Chain capture and replay. Only
+        // the assignment view expands to the destination shape.
+        let source = if selection.shape() == source.shape() {
+            source
+        } else {
+            source.broadcast(selection.shape().into())?
+        };
 
         let complete = selection.is_full();
         // Read a consistent target while building an unpublished replacement.

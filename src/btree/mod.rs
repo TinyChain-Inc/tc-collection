@@ -5,7 +5,7 @@
 mod codec;
 mod file;
 mod route;
-mod schema;
+pub(crate) mod schema;
 mod stream;
 
 use std::ops::Bound;

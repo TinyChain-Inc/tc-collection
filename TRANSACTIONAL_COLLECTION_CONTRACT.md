@@ -40,7 +40,8 @@ Incremental codecs retain bounded field decoding and delegate semantic validatio
 to the same schema constructors.
 
 Native BTree construction requires an explicit schema. Each column contains its
-name and dtype.
+name and dtype. Delete a row with `DELETE` on the BTree itself, using the row
+as the key.
 
 Value-backed schemas represent dtype references as canonical hostless Links.
 Their conversion delegates to `tc-value`'s type-reference conversion; collection
@@ -142,10 +143,16 @@ empty results.
 Locally detected storage integrity failures retain typed recovery provenance.
 `StorageContext::storage_error` delegates recovery policy to the caller before
 terminal projection erases error types, including errors from lazy collection
-streams. Its default returns the error for direct callers to recover; the server
-implementation terminates the host. Interrupted durable publication marks the
-live owner unusable until it is reopened. Collections choose no distributed
-decision or repair policy.
+streams. The default returns the error for direct callers to recover. The server
+implementation terminates the host. A source failure during collection encoding
+ends the row stream with an encoding error. Interrupted durable publication
+marks the live owner unusable until it is reopened. Collections choose no
+distributed decision or repair policy.
+
+Streamed BTree keys and Table rows follow their logical column definitions.
+Readers restore numeric width and signedness from the schema when the wire
+representation can be converted exactly. Auxiliary index file names are checked
+when constructing native storage.
 
 Callers serialize lifecycle decisions for a collection. Before commit, they
 prevent new mutations in that transaction and finish its mutating operations.
@@ -478,6 +485,9 @@ model changes.
 
 ## Tensor values and numerical execution
 
+Read Tensor metadata with keyless `GET` on `dtype`, `shape`, `ndim`, or
+`size`. The shape is a structural tuple, so its dimensions support keyed reads.
+
 Native sparse nodes use `b-tree` framing and fensor's bounded typed row codec.
 See the [fensor native storage contract](https://github.com/TinyChain-Inc/fensor/blob/main/DESIGN.md#native-storage-and-sources).
 Collection file adapters own dtype tags and byte-format selection, and delegate
@@ -506,7 +516,13 @@ identity. Explicit copying constructs an independent base.
 
 The base owns point writes, whole-tensor writes, and writes to a selection in its
 own coordinates. Write ranges accept fixed coordinates and forward stepped spans.
-The base validates the range before reserving blocks or staging updates.
+Keyed GET, PUT, and DELETE use the same selection syntax. Omitted trailing axes
+select their full extent. Open span endpoints default to the axis edges, and
+negative coordinates and endpoints count from the end of their axis. Bounds are
+checked against the shape. The base validates the write selection and broadcasts
+a Tensor source of the same dtype to the selection shape before reserving blocks
+or staging updates. Chain captures the source at its original shape and uses the
+same assignment when replaying the write.
 
 Native geometry uses compact row-major chunks of at most 4,096 elements. Each
 sparse-coordinate prefix has an independent dense suffix region, with a partial
@@ -517,11 +533,17 @@ Complete dense wire payloads are `[[dtype_path, shape], values]`; sparse payload
 are `[[dtype_path, shape], [[coordinate, value], ...]]`. Literal PUT uses the
 same pair of fields. A sparse entry starts with a coordinate sequence, while a
 complex number starts with a numeric component. An empty contents array denotes
-an all-zero sparse Tensor. Sparse entries are ordered and unique, and absent
-coordinates are zero. Sparse decoding and literals use the trailing axis.
+an all-zero sparse Tensor of positive rank. Sparse entries are ordered and
+unique, and absent coordinates are zero. A nonfinal sparse axis appears as the
+third schema field, including on empty values. Omission selects the final axis
+for sparse values. Terminal consumers can stream full-coordinate entries or
+group occupied prefixes into bounded dense sub-tensors with the trailing shape.
 Both input paths require canonical dtype paths, nonnegative integer dimensions
 and coordinates, and numeric values. Complex pairs require two real numeric
 components. The cast route uses the same canonical dtype references.
+TBON packs shapes, sparse coordinates, and dense values into typed primitive
+arrays. Dense complex arrays interleave real and imaginary components, and each
+sparse complex value stores both components in a typed pair.
 Replica comparison hashes the logical schema and ordered contents, including
 only nonzero entries for sparse values.
 
@@ -529,11 +551,12 @@ Native reopening descriptors retain the selected zero-based sparse axis alongsid
 dtype and shape. Service declarations may supply that axis as an explicit storage
 setting. The `"sparse"` tag in a declaration selects the trailing axis.
 
-Collection Tensor metadata requires a nonempty shape with positive dimensions and
-at most 4096 axes. Typed construction, literals, decoding, transformed results,
+Collection Tensor metadata requires positive dimensions and at most 4096 axes.
+A dense rank-zero tensor has one value at the empty coordinate. Typed
+construction, literals, decoding, transformed results,
 schema extraction, and copy-layout preparation share this representability
-boundary. Unsupported scalar, empty, or over-rank Tensor results return structured
-errors; existing scalar GET and complete-reduction results remain Numbers. Native
+boundary. Zero-sized, rank-zero sparse, and over-rank Tensor results return
+structured errors. Existing scalar GET and complete-reduction results remain Numbers. Native
 fensor views retain their own capabilities. Validation does not materialize values
 or change numerical policy.
 

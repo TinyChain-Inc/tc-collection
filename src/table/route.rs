@@ -1,7 +1,4 @@
-//! Individual route handler structs.
-//!
-//! Table delegates each verb to these table-owned operations. This
-//! module has no transport or serialization responsibilities.
+//! Table-owned routes for persistent tables and read-only views.
 
 use b_table::Range;
 use number_general::{Number, NumberClass, UIntType};
@@ -10,27 +7,34 @@ use tc_error::{TCResult, bad_request};
 use tc_ir::{Id, Map, Scalar};
 use tc_value::Value;
 
-use super::selector::{KeyOrRange, cast_into_range};
-use crate::CollectionState;
-use crate::table::Table;
+use crate::{CollectionState, StorageContext};
+use super::Table;
+use selector::{KeyOrRange, cast_into_range};
 
-/// Handler for schema and column-name routes.
-///
-/// Holds a function pointer that extracts the schema `Value` from the table.
-/// Ported from v1 `SchemaHandler<'a, T>`.
-pub struct SchemaHandler<'a, Txn: crate::StorageContext> {
+mod selector;
+
+struct TableHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct ContainsHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct CountHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct InsertHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct IsEmptyHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct LimitHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct OrderHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+struct SelectHandler<'a, Txn: StorageContext>(&'a Table<Txn>);
+
+struct SchemaHandler<'a, Txn: StorageContext> {
     table: &'a Table<Txn>,
     schema_fn: fn(&Table<Txn>) -> Value,
 }
 
-impl<'a, Txn: crate::StorageContext> SchemaHandler<'a, Txn> {
-    pub fn new(table: &'a Table<Txn>, schema_fn: fn(&Table<Txn>) -> Value) -> Self {
+impl<'a, Txn: StorageContext> SchemaHandler<'a, Txn> {
+    fn new(table: &'a Table<Txn>, schema_fn: fn(&Table<Txn>) -> Value) -> Self {
         Self { table, schema_fn }
     }
 }
 
 /// Return all column definitions.
-pub fn column_schema<Txn: crate::StorageContext>(table: &Table<Txn>) -> Value {
+fn column_schema<Txn: StorageContext>(table: &Table<Txn>) -> Value {
     let columns = table
         .schema()
         .column_schema()
@@ -41,13 +45,13 @@ pub fn column_schema<Txn: crate::StorageContext>(table: &Table<Txn>) -> Value {
 }
 
 /// Return the primary-key column definitions.
-pub fn key_columns<Txn: crate::StorageContext>(table: &Table<Txn>) -> Value {
+fn key_columns<Txn: StorageContext>(table: &Table<Txn>) -> Value {
     let key = table.schema().key_schema().map(Value::cast_from).collect();
     Value::Tuple(key)
 }
 
 /// Return the primary-key column names.
-pub fn key_names<Txn: crate::StorageContext>(table: &Table<Txn>) -> Value {
+fn key_names<Txn: StorageContext>(table: &Table<Txn>) -> Value {
     Value::Tuple(
         table
             .schema()
@@ -58,109 +62,36 @@ pub fn key_names<Txn: crate::StorageContext>(table: &Table<Txn>) -> Value {
     )
 }
 
-/// Handler for `<table>/contains` — check row presence (All / Key / Range).
-///
-/// Ported from v1 `ContainsHandler<Txn, FE>`.
-#[derive(Clone)]
-pub struct ContainsHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
+impl<State, Txn> tc_ir::Route<State> for Table<Txn>
+where
+    State: crate::CollectionState<Txn = Txn>,
+    Txn: StorageContext,
+{
+    fn route<'a>(
+        &'a self,
+        path: &[pathlink::PathSegment],
+    ) -> Option<Box<dyn tc_ir::Handler<'a, State> + 'a>> {
+        let handler: Box<dyn tc_ir::Handler<'a, State> + 'a> = if path.is_empty() {
+            Box::new(TableHandler(self))
+        } else if path.len() == 1 {
+            match path[0].as_str() {
+                "columns" => Box::new(SchemaHandler::new(self, column_schema)),
+                "contains" => Box::new(ContainsHandler(self)),
+                "count" => Box::new(CountHandler(self)),
+                "insert" => Box::new(InsertHandler(self)),
+                "is_empty" => Box::new(IsEmptyHandler(self)),
+                "key_columns" => Box::new(SchemaHandler::new(self, key_columns)),
+                "key_names" => Box::new(SchemaHandler::new(self, key_names)),
+                "limit" => Box::new(LimitHandler(self)),
+                "order" => Box::new(OrderHandler(self)),
+                "select" => Box::new(SelectHandler(self)),
+                _ => return None,
+            }
+        } else {
+            return None;
+        };
 
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for ContainsHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-/// Handler for `<table>/count` — count rows (All / Key / Range).
-///
-/// Ported from v1 `CountHandler<T>`.
-#[derive(Clone)]
-pub struct CountHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-#[derive(Clone)]
-pub struct IsEmptyHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for IsEmptyHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-#[derive(Clone)]
-pub struct InsertHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for InsertHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for CountHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-/// Handler for `<table>/limit` — cap the row stream.
-///
-/// Ported from v1 `LimitHandler<T>`.
-#[derive(Clone)]
-pub struct LimitHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for LimitHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-/// Handler for `<table>/order` — order the row stream.
-///
-/// Ported from v1 `OrderHandler<T>`.
-#[derive(Clone)]
-pub struct OrderHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for OrderHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-/// Handler for `<table>/select` — project columns.
-///
-/// Ported from v1 `SelectHandler<T>`.
-#[derive(Clone)]
-pub struct SelectHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for SelectHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
-    }
-}
-
-/// Handler for `<table>` — read / slice / upsert / update / truncate / delete.
-///
-/// Ported from v1 `TableHandler<Txn, FE>`.
-#[derive(Clone)]
-pub struct TableHandler<'a, Txn: crate::StorageContext> {
-    table: &'a Table<Txn>,
-}
-
-impl<'a, Txn: crate::StorageContext> From<&'a Table<Txn>> for TableHandler<'a, Txn> {
-    fn from(table: &'a Table<Txn>) -> Self {
-        Self { table }
+        Some(handler)
     }
 }
 
@@ -188,7 +119,7 @@ fn value_from_state<State: CollectionState>(state: State, expected: &str) -> TCR
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for TableHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -197,7 +128,7 @@ where
         Some(Box::new(move |txn, request| {
             Box::pin(async move {
                 let txn_id = txn.id();
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -222,7 +153,7 @@ where
     {
         Some(Box::new(move |txn, key, value| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let key: Value =
                     key.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -258,7 +189,7 @@ where
     {
         Some(Box::new(move |_txn, request| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let value = Value::Tuple(
                     request
                         .into_iter()
@@ -283,7 +214,7 @@ where
     {
         Some(Box::new(move |txn, request| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -300,7 +231,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for ContainsHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -309,7 +240,7 @@ where
         Some(Box::new(move |txn, request| {
             Box::pin(async move {
                 let txn_id = txn.id();
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -331,7 +262,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for CountHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -340,7 +271,7 @@ where
         Some(Box::new(move |txn, request| {
             Box::pin(async move {
                 let txn_id = txn.id();
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -362,7 +293,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for IsEmptyHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -371,7 +302,7 @@ where
         Some(Box::new(move |txn, request| {
             Box::pin(async move {
                 let txn_id = txn.id();
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -392,7 +323,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for InsertHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn put<'txn>(self: Box<Self>) -> Option<tc_ir::PutHandler<'a, 'txn, State>>
     where
@@ -400,7 +331,7 @@ where
     {
         Some(Box::new(move |txn, key, values| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let key = value_from_state(State::from(key), "a Table key")?;
                 let key: Vec<Value> =
                     key.try_cast_into(|value| bad_request!("expected a Table key, not {value:?}"))?;
@@ -418,7 +349,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for LimitHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -426,7 +357,7 @@ where
     {
         Some(Box::new(move |_txn, request| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -449,7 +380,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for OrderHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -457,7 +388,7 @@ where
     {
         Some(Box::new(move |_txn, request| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -479,7 +410,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for SelectHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -487,7 +418,7 @@ where
     {
         Some(Box::new(move |_txn, request| {
             Box::pin(async move {
-                let table = self.table;
+                let table = self.0;
                 let value: Value =
                     request.try_cast_into(|s| bad_request!("expected a value, not {s:?}"))?;
 
@@ -503,7 +434,7 @@ where
 impl<'a, State, Txn> tc_ir::Handler<'a, State> for SchemaHandler<'a, Txn>
 where
     State: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
+    Txn: StorageContext,
 {
     fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, State>>
     where
@@ -523,3 +454,7 @@ where
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/table/public/tests.rs"]
+mod tests;

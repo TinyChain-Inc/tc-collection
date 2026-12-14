@@ -1,14 +1,15 @@
-use async_hash::{Digest, Hash, SequenceHash, Sha256, hash_try_stream};
+use async_hash::{Digest, Hash, SequenceHash, Sha256};
 use futures::{TryStream, TryStreamExt};
 use safecast::{CastFrom, TryCastFrom};
 use tc_ir::{Sha256Hash, Transact, TxnId, Typed};
-use tc_value::Value;
-use tc_value::class::NativeClass;
+use tc_value::{Value, class::NativeClass};
 
-use crate::btree::{BTree, BTreeColumnSchema, BTreeSchema};
-use crate::route::CollectionState;
-use crate::table::{PersistentTable, Table};
-use crate::tensor::Tensor;
+use crate::{
+    btree::{BTree, BTreeSchema},
+    route::CollectionState,
+    table::{PersistentTable, Table},
+    tensor::Tensor,
+};
 
 fn hash_collection(descriptor: (pathlink::PathBuf, Value), contents: Sha256Hash) -> Sha256Hash {
     let mut digest = Sha256::new();
@@ -47,20 +48,7 @@ impl TryFrom<(pathlink::PathBuf, Value)> for CollectionSchema {
             .ok_or_else(|| tc_error::TCError::bad_request("invalid collection class"))?;
 
         match class {
-            crate::CollectionType::BTree(_) => {
-                let Value::Tuple(columns) = schema else {
-                    return Err(tc_error::TCError::bad_request(
-                        "expected BTree schema columns",
-                    ));
-                };
-
-                let columns: Vec<_> = columns
-                    .into_iter()
-                    .map(BTreeColumnSchema::try_from)
-                    .collect::<Result<_, _>>()?;
-
-                BTreeSchema::try_from(columns).map(Self::BTree)
-            }
+            crate::CollectionType::BTree(_) => BTreeSchema::try_from(schema).map(Self::BTree),
             crate::CollectionType::Table(_) => {
                 crate::table::TableSchema::try_from(schema).map(Self::Table)
             }
@@ -100,6 +88,12 @@ impl<Txn: crate::StorageContext> From<Tensor<Txn>> for Collection<Txn> {
     }
 }
 
+impl<Txn: crate::StorageContext> From<BTree<Txn>> for Collection<Txn> {
+    fn from(tree: BTree<Txn>) -> Self {
+        Self::BTree(Box::new(tree))
+    }
+}
+
 impl<Txn: crate::StorageContext> From<PersistentTable<Txn>> for Collection<Txn> {
     fn from(table: PersistentTable<Txn>) -> Self {
         Self::Table(Box::new(table.into()))
@@ -126,6 +120,50 @@ impl<Txn: crate::StorageContext> From<Table<Txn>> for Collection<Txn> {
 }
 
 impl<Txn: crate::StorageContext> Collection<Txn> {
+    /// Construct a fresh row collection from a logical schema and semantic rows.
+    pub async fn from_rows(
+        txn: &Txn,
+        class: crate::CollectionType,
+        schema: Value,
+        rows: impl futures::Stream<Item = tc_error::TCResult<Value>> + Send,
+    ) -> tc_error::TCResult<Self> {
+        match class {
+            crate::CollectionType::BTree(_) => {
+                let schema = BTreeSchema::try_from(schema)?;
+                BTree::from_rows(txn, schema, rows).await.map(Self::from)
+            }
+            crate::CollectionType::Table(_) => {
+                Table::from_rows(txn, schema, rows).await.map(Self::from)
+            }
+            crate::CollectionType::Tensor(_) => Err(tc_error::TCError::bad_request(
+                "expected typed Tensor contents",
+            )),
+        }
+    }
+
+    /// Retain transaction-bound expressions for a native consumer.
+    pub async fn retain_read(&self, source: &Txn, consumer: &Txn) -> tc_error::TCResult<Self> {
+        match self {
+            Self::Tensor(tensor) => tensor.retain_read(source, consumer).await.map(Self::Tensor),
+            collection => Ok(collection.clone()),
+        }
+    }
+
+    pub fn class(&self) -> crate::CollectionType {
+        match self {
+            Self::BTree(_) => crate::BTreeType.into(),
+            Self::Table(_) => crate::TableType.into(),
+            Self::Tensor(_) => crate::TensorType.into(),
+        }
+    }
+
+    pub fn key_width(&self) -> Option<usize> {
+        match self {
+            Self::Table(table) => Some(table.schema().key().len()),
+            _ => None,
+        }
+    }
+
     pub fn schema(&self) -> tc_error::TCResult<CollectionSchema> {
         match self {
             Self::BTree(view) => Ok(CollectionSchema::BTree(view.schema().clone())),
@@ -140,9 +178,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         schema: CollectionSchema,
     ) -> tc_error::TCResult<Self> {
         match schema {
-            CollectionSchema::BTree(schema) => {
-                Ok(Self::BTree(Box::new(BTree::create(dir, schema).await?)))
-            }
+            CollectionSchema::BTree(schema) => Ok(BTree::create(dir, schema).await?.into()),
             CollectionSchema::Table(schema) => {
                 Ok(PersistentTable::try_new(dir, schema).await?.into())
             }
@@ -156,9 +192,7 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         schema: CollectionSchema,
     ) -> tc_error::TCResult<Self> {
         match schema {
-            CollectionSchema::BTree(schema) => Ok(Self::BTree(Box::new(
-                Box::pin(BTree::load(dir, schema)).await?,
-            ))),
+            CollectionSchema::BTree(schema) => Ok(Box::pin(BTree::load(dir, schema)).await?.into()),
             CollectionSchema::Tensor(schema) => {
                 Box::pin(Tensor::load(dir, schema)).await.map(Self::Tensor)
             }
@@ -171,19 +205,16 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
 
     /// Hash the class, logical schema, and contents without encoding.
     pub async fn hash(&self, txn_id: TxnId) -> tc_error::TCResult<Sha256Hash> {
-        if let Self::Tensor(tensor) = self
-            && matches!(tensor.layout(), fensor::Layout::Sparse { .. })
-        {
-            let descriptor = (
-                crate::TensorType.path(),
-                tensor.schema()?.into_default_sparse().into(),
-            );
-            let elements = tensor.sparse_elements(txn_id).await?;
-            let contents = hash_try_stream::<Sha256, _, _, _>(elements).await?;
-            return Ok(hash_collection(descriptor, contents));
+        match self {
+            Self::Tensor(tensor) => {
+                let (schema, contents) = tensor.hash_semantic(txn_id).await?;
+                Ok(hash_collection(
+                    CollectionSchema::Tensor(schema).into(),
+                    contents,
+                ))
+            }
+            _ => self.hash_native_capture(txn_id).await,
         }
-
-        self.hash_native_capture(txn_id).await
     }
 
     /// Hash a native capture with its reopening descriptor for local integrity checks.
@@ -272,7 +303,7 @@ impl<Txn: crate::StorageContext> crate::CopyFrom<&Collection<Txn>> for Collectio
         match source {
             Self::BTree(view) => BTree::copy_from(txn, dir, view.as_ref())
                 .await
-                .map(|view| Self::BTree(Box::new(view))),
+                .map(Self::from),
             Self::Table(table) => PersistentTable::copy_from(txn, dir, table.as_ref())
                 .await
                 .map(Self::from),

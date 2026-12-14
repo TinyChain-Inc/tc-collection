@@ -1188,6 +1188,7 @@ dependencies = [
  "futures",
  "get-size",
  "hr-id",
+ "num-complex",
  "number-general",
  "pathlink",
  "safecast",

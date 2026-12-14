@@ -3,12 +3,12 @@
 //! - `file`: runtime behavior, transaction state, and query/mutation logic.
 //! - `stream`: permit-bound row stream with lazy `limit`/`select` transforms.
 //! - `view`: lazy view structs (`TableSlice`, `Limited`, `Selection`).
-//! - `public`: public API route handlers (ports v1 `public.rs`).
+//! - `route`: Table-owned route handlers and selector parsing.
 //! - `tests`: behavioral regression coverage for transactional visibility semantics.
 mod codec;
 mod file;
-pub mod public;
-mod schema;
+mod route;
+pub(crate) mod schema;
 mod stream;
 mod view;
 
@@ -104,7 +104,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         self.slice(Range::default(), columns, reverse)
     }
 
-    pub(crate) async fn read_row(
+    async fn read_row(
         &self,
         txn_id: TxnId,
         key: &[Value],
@@ -118,7 +118,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         }
     }
 
-    pub(crate) async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
+    async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
         match self {
             Self::File(table) => table.contains_row(txn_id, key).await,
             Self::Slice(table) => table.read_row(txn_id, key).await.map(|row| row.is_some()),
@@ -168,7 +168,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         }
     }
 
-    pub(crate) async fn delete_row(&self, txn: &Txn, key: Vec<Value>) -> TCResult<()> {
+    async fn delete_row(&self, txn: &Txn, key: Vec<Value>) -> TCResult<()> {
         match self {
             Self::File(table) => table.delete_row(txn, key).await,
             _ => Err(TCError::bad_request(
@@ -177,7 +177,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         }
     }
 
-    pub(crate) async fn truncate(&self, txn: &Txn, range: Range<Id, Value>) -> TCResult<()> {
+    async fn truncate(&self, txn: &Txn, range: Range<Id, Value>) -> TCResult<()> {
         match self {
             Self::File(table) => table.truncate(txn, range).await,
             _ => Err(TCError::bad_request(
@@ -186,7 +186,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         }
     }
 
-    pub(crate) async fn update(
+    async fn update(
         &self,
         txn: &Txn,
         range: Range<Id, Value>,

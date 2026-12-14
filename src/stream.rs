@@ -29,11 +29,11 @@ impl<T, Guard> GuardedStream<T, Guard> {
     }
 
     /// Transform the contents while keeping termination cleanup outside the transform.
-    pub(crate) fn map_stream(
+    pub(crate) fn map_stream<U>(
         self,
-        map: impl FnOnce(BoxStream<'static, T>) -> BoxStream<'static, T>,
-    ) -> Self {
-        Self {
+        map: impl FnOnce(BoxStream<'static, T>) -> BoxStream<'static, U>,
+    ) -> GuardedStream<U, Guard> {
+        GuardedStream {
             stream: self.stream.map(map),
             guard: self.guard,
         }

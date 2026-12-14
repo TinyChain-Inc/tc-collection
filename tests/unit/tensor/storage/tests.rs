@@ -1347,6 +1347,24 @@ async fn aliased_sources_reserve_one_combined_interval() {
         drop(left);
         drop(right);
         tensor.write_value(&txn, &[3], 1.0.into()).await.unwrap();
+
+        let source = tensor
+            .clone()
+            .slice(vec![AxisRange::In(3, 4, 1)].into())
+            .unwrap();
+
+        tensor
+            .write_tensor_range(&txn, vec![AxisRange::In(1, 4, 1)].into(), source)
+            .await
+            .unwrap();
+
+        for index in 1..4 {
+            assert_eq!(
+                tensor.read_value(txn.id(), &[index]).await.unwrap(),
+                1.0.into()
+            );
+        }
+        assert_eq!(tensor.read_value(txn.id(), &[0]).await.unwrap(), 0.0.into());
     })
     .await;
 }

@@ -1,13 +1,12 @@
 use fensor::{Layout, Shape};
-use number_general::Number;
-use safecast::{CastFrom, TryCastFrom};
+use number_general::{Number, NumberClass};
+use safecast::TryCastFrom;
 use tc_error::{TCError, TCResult};
 use tc_value::{NumberType, Value, ValueType};
 
-/// Maximum dimensions admitted by collection wire and filesystem metadata.
 pub(crate) const MAX_TENSOR_METADATA_RANK: usize = 4096;
 
-pub(super) const SPARSE_TAG: &str = "sparse";
+const SPARSE_TAG: &str = "sparse";
 
 /// Tensor dtype, shape, and optional last sparse axis for native storage.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -18,7 +17,7 @@ pub struct TensorSchema {
 
 impl TensorSchema {
     /// Omit the axis for dense storage; otherwise specify the last sparse dimension.
-    /// Shapes require 1–4096 nonzero dimensions; scalar results use `Number`.
+    /// Dense tensors allow rank zero. Nonempty shapes require positive dimensions.
     pub fn new(dtype: NumberType, shape: Shape, sparse_axis: Option<usize>) -> TCResult<Self> {
         let layout = sparse_axis.map_or(Layout::Dense, |axis| Layout::Sparse { axis: Some(axis) });
         Self::from_geometry(dtype, shape, layout)
@@ -44,16 +43,12 @@ impl TensorSchema {
 
         let sparse_axis = match layout {
             Layout::Dense => None,
-            Layout::Sparse { axis } => axis.or_else(|| shape.len().checked_sub(1)),
+            Layout::Sparse { axis } => Some(sparse_axis(shape, axis)?),
         };
 
-        if sparse_axis.is_some_and(|axis| axis >= shape.len()) {
-            return Err(TCError::bad_request("sparse axis out of bounds"));
-        }
-
-        if shape.is_empty() || shape.contains(&0) {
+        if shape.contains(&0) {
             return Err(TCError::bad_request(
-                "Collection Tensor requires a nonempty shape with nonzero dimensions",
+                "Collection Tensor requires positive dimensions",
             ));
         }
 
@@ -84,6 +79,10 @@ impl TensorSchema {
         self.sparse_axis.is_some()
     }
 
+    pub fn sparse_axis(&self) -> Option<usize> {
+        self.sparse_axis
+    }
+
     pub(super) fn native(&self) -> &fensor::TensorSchema {
         &self.native
     }
@@ -98,30 +97,9 @@ impl TensorSchema {
         }
     }
 
-    pub(super) fn logical_value(&self) -> Value {
-        self.value(None)
-    }
-
-    pub(crate) fn into_default_sparse(mut self) -> Self {
+    pub(super) fn into_default_sparse(mut self) -> Self {
         self.sparse_axis = self.shape().len().checked_sub(1);
         self
-    }
-
-    fn value(&self, sparse: Option<Value>) -> Value {
-        let mut fields = vec![
-            Value::cast_from(ValueType::Number(self.dtype())),
-            Value::Tuple(self.shape().iter().copied().map(Value::from).collect()),
-        ];
-
-        fields.extend(sparse);
-        Value::Tuple(fields)
-    }
-}
-
-/// The native storage descriptor retains the selected axis for strict reopening.
-impl From<TensorSchema> for Value {
-    fn from(schema: TensorSchema) -> Self {
-        schema.value(schema.sparse_axis.map(|axis| Value::from(axis as u64)))
     }
 }
 
@@ -173,6 +151,50 @@ impl TryFrom<Value> for TensorSchema {
     }
 }
 
+pub(super) fn sparse_axis(shape: &[u64], axis: Option<usize>) -> TCResult<usize> {
+    axis.or_else(|| shape.len().checked_sub(1))
+        .filter(|axis| *axis < shape.len())
+        .ok_or_else(|| TCError::bad_request("sparse axis out of bounds"))
+}
+
+pub(super) fn validate_dtype(dtype: NumberType) -> TCResult<()> {
+    match dtype {
+        NumberType::Int(
+            number_general::IntType::I8
+            | number_general::IntType::I16
+            | number_general::IntType::I32
+            | number_general::IntType::I64,
+        )
+        | NumberType::UInt(
+            number_general::UIntType::U8
+            | number_general::UIntType::U16
+            | number_general::UIntType::U32
+            | number_general::UIntType::U64,
+        )
+        | NumberType::Float(number_general::FloatType::F32 | number_general::FloatType::F64)
+        | NumberType::Complex(
+            number_general::ComplexType::C32 | number_general::ComplexType::C64,
+        ) => Ok(()),
+        _ => Err(TCError::bad_request("unsupported Tensor dtype")),
+    }
+}
+
+/// Validate the logical shape and return the number of elements.
+pub(super) fn tensor_size(shape: &[u64]) -> TCResult<u64> {
+    if shape.len() > MAX_TENSOR_METADATA_RANK {
+        return Err(TCError::bad_request("too many Tensor dimensions"));
+    }
+
+    if shape.contains(&0) {
+        return Err(TCError::bad_request("Tensor requires nonzero dimensions"));
+    }
+
+    shape.iter().try_fold(1u64, |size, dim| {
+        size.checked_mul(*dim)
+            .ok_or_else(|| TCError::bad_request("Tensor logical size exceeds u64"))
+    })
+}
+
 pub(super) fn dtype(value: Value) -> TCResult<NumberType> {
     match ValueType::opt_cast_from(value) {
         Some(ValueType::Number(dtype)) => Ok(dtype),
@@ -188,4 +210,19 @@ pub(super) fn dimension(value: Number) -> TCResult<u64> {
             "expected an unsigned integer dimension",
         )),
     }
+}
+
+pub(super) fn complex_value(re: Number, im: Number) -> TCResult<Number> {
+    let component = |number| {
+        if !matches!(number, Number::Float(_) | Number::Int(_) | Number::UInt(_)) {
+            return Err(TCError::bad_request("expected a real Tensor component"));
+        }
+
+        number_general::FloatType::F64
+            .try_cast(number)
+            .map(f64::from)
+            .map_err(TCError::bad_request)
+    };
+
+    Ok(Number::from([component(re)?, component(im)?]))
 }

@@ -129,7 +129,7 @@ and overflow checks. It disables LTO and debug symbols, while leaving the
 production release profile unchanged:
 
 ```bash
-cargo test --profile dev-opt --lib table::public::tests::get_limit -- --exact
+cargo test --profile dev-opt --lib table::route::tests::get_limit -- --exact
 ```
 
 Use this only when optimized iteration is useful. It does not replace actual

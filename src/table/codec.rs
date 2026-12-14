@@ -1,55 +1,44 @@
 use destream::de;
+use futures::{Stream, TryStreamExt};
+use tc_error::{TCError, TCResult};
 use tc_value::Value;
 
+use crate::decode::Rows;
 use super::{PersistentTable, Table, TableSchema};
 
 impl<Txn: crate::StorageContext> de::FromStream for Table<Txn> {
     type Context = Txn;
 
     async fn from_stream<D: de::Decoder>(txn: Txn, decoder: &mut D) -> Result<Self, D::Error> {
-        let mut payload = decoder.open_container(de::Kind::Seq, None).await?;
-        if payload.slot() == de::Slot::End {
-            return Err(de::Error::custom("Table payload must be [schema, rows]"));
-        }
+        let (schema, rows) = Rows::open::<Value, _>(decoder).await?;
+        Self::from_rows(&txn, schema, rows.into_values(decoder))
+            .await
+            .map_err(de::Error::custom)
+    }
+}
 
-        let value = Value::from_stream((), decoder).await?;
-        decoder.finish_child(&mut payload).await?;
-        if payload.slot() == de::Slot::End {
-            return Err(de::Error::custom("Table payload must be [schema, rows]"));
-        }
+impl<Txn: crate::StorageContext> Table<Txn> {
+    /// Construct a fresh Table from its logical schema and rows.
+    pub(crate) async fn from_rows(
+        txn: &Txn,
+        schema: Value,
+        rows: impl Stream<Item = TCResult<Value>> + Send,
+    ) -> TCResult<Self> {
+        let schema = TableSchema::try_from(schema)?;
+        let table =
+            PersistentTable::unpublished(txn.subcontext_unique().context().await?, schema).await?;
 
-        let schema = TableSchema::try_from(value).map_err(de::Error::custom)?;
-        let table = PersistentTable::unpublished(
-            txn.subcontext_unique()
-                .context()
-                .await
-                .map_err(de::Error::custom)?,
-            schema,
-        )
-        .await
-        .map_err(de::Error::custom)?;
-
-        let mut rows = decoder.open_container(de::Kind::Seq, None).await?;
-        while rows.slot() != de::Slot::End {
-            let Value::Tuple(row) = Value::from_stream((), decoder).await? else {
-                return Err(de::Error::custom("table row must be a tuple"));
+        let mut rows = std::pin::pin!(rows);
+        while let Some(row) = rows.try_next().await? {
+            let Value::Tuple(mut row) = row else {
+                return Err(TCError::bad_request("table row must be a tuple"));
             };
 
-            table
-                .load_literal_row(row)
-                .await
-                .map_err(de::Error::custom)?;
-
-            decoder.finish_child(&mut rows).await?;
+            super::schema::normalize_row(&mut row, table.schema().primary().column_types())?;
+            table.load_literal_row(row).await?;
         }
 
-        decoder.finish_child(&mut payload).await?;
-        if payload.slot() != de::Slot::End {
-            <de::IgnoredAny as de::FromStream>::from_stream((), decoder).await?;
-            return Err(de::Error::custom("Table payload must be [schema, rows]"));
-        }
-
-        table.finish_creation().await.map_err(de::Error::custom)?;
+        table.finish_creation().await?;
         Ok(Table::File(table))
     }
 }

@@ -1,15 +1,19 @@
-use std::collections::{HashMap, HashSet};
-use std::fmt;
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    fmt,
+};
 
-use b_table::{IndexSchema, Schema};
+use b_table::{IndexSchema, Schema, validate_index_name};
 use b_tree::Schema as BTreeSchema;
+use destream::en;
+use hr_id::Id;
 use safecast::{CastFrom, TryCastFrom};
 use tc_error::TCError;
-use tc_ir::Id;
 use tc_value::{Value, ValueType};
 
-use super::stream::Projection;
 use crate::btree::StorageConfig;
+use super::stream::Projection;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Column {
@@ -131,21 +135,9 @@ impl TableSchema {
         indices: Vec<(String, Vec<Id>)>,
         storage: StorageConfig,
     ) -> Result<Self, TCError> {
-        if key.is_empty() {
-            return Err(tc_error::bad_request!(
-                "table schema must have at least one key column"
-            ));
-        }
-
+        let value_columns = validate_schema(&key, &values, &indices)?;
         let key_names: Vec<Id> = key.iter().map(|c| c.name.clone()).collect();
         let value_names: Vec<Id> = values.iter().map(|c| c.name.clone()).collect();
-
-        let mut column_map: HashMap<&Id, &Column> =
-            HashMap::with_capacity(key.len() + values.len());
-
-        for col in key.iter().chain(values.iter()) {
-            column_map.insert(&col.name, col);
-        }
 
         let mut primary_columns = Vec::with_capacity(key.len() + values.len());
         primary_columns.extend(key.iter().cloned());
@@ -154,21 +146,9 @@ impl TableSchema {
 
         let mut aux_indices = Vec::with_capacity(indices.len());
         for (index_name, column_names) in indices {
-            if column_names.is_empty() || column_names.iter().any(|name| key_names.contains(name)) {
-                return Err(tc_error::bad_request!(
-                    "index {index_name} must declare nonempty value columns; primary keys are appended automatically"
-                ));
-            }
-
             let mut index_columns = Vec::with_capacity(column_names.len() + key.len());
             for name in &column_names {
-                let col = column_map.get(name).copied().ok_or_else(|| {
-                    tc_error::bad_request!(
-                        "index {index_name} references nonexistent column {name}"
-                    )
-                })?;
-
-                index_columns.push(col.clone());
+                index_columns.push(value_columns[name].clone());
             }
 
             for col in &key {
@@ -309,17 +289,7 @@ impl Schema for TableSchema {
         }
 
         let key_types = &self.primary.column_types[..self.key.len()];
-        for (i, (value, expected)) in key.iter().zip(key_types.iter()).enumerate() {
-            let actual = value.class();
-            if !expected.accepts(&actual) {
-                return Err(tc_error::bad_request!(
-                    "key column {i} expected {:?} but got {:?}",
-                    expected,
-                    actual
-                ));
-            }
-        }
-
+        validate_column_values(&key, key_types, "key")?;
         Ok(key)
     }
 
@@ -333,17 +303,7 @@ impl Schema for TableSchema {
         }
 
         let value_types = &self.primary.column_types[self.key.len()..];
-        for (i, (value, expected)) in values.iter().zip(value_types.iter()).enumerate() {
-            let actual = value.class();
-            if !expected.accepts(&actual) {
-                return Err(tc_error::bad_request!(
-                    "value column {i} expected {:?} but got {:?}",
-                    expected,
-                    actual
-                ));
-            }
-        }
-
+        validate_column_values(&values, value_types, "value")?;
         Ok(values)
     }
 }
@@ -374,62 +334,203 @@ impl TryFrom<Value> for TableSchema {
     type Error = TCError;
 
     fn try_from(value: Value) -> Result<Self, Self::Error> {
-        let (columns, indices) = <(Value, Value)>::try_cast_from(value, |_| {
-            tc_error::bad_request!("expected Table schema [[key, values], indices]")
-        })?;
-
-        let (key, values) = <(Value, Value)>::try_cast_from(columns, |_| {
-            tc_error::bad_request!("expected Table schema columns [key, values]")
-        })?;
-
-        let key = cast_column_list(key, "key")?;
-        let values = cast_column_list(values, "value")?;
-        let indices = cast_index_list(indices)?;
-
+        let (key, values, indices) = parse_schema(Cow::Owned(value))?;
         Self::new(key, values, indices, StorageConfig::default())
     }
 }
 
-fn cast_column_list(value: Value, kind: &str) -> Result<Vec<Column>, TCError> {
+type Indices = Vec<(String, Vec<Id>)>;
+
+pub(crate) fn row_schema(schema: &Value) -> Result<(usize, Vec<ValueType>), TCError> {
+    let (key, values, indices) = parse_schema(Cow::Borrowed(schema))?;
+    validate_schema(&key, &values, &indices)?;
+
+    let key_width = key.len();
+    let dtypes = key
+        .into_iter()
+        .chain(values)
+        .map(|column| column.dtype)
+        .collect();
+
+    Ok((key_width, dtypes))
+}
+
+fn parse_schema(schema: Cow<'_, Value>) -> Result<(Vec<Column>, Vec<Column>, Indices), TCError> {
+    let (columns, indices) = pair(schema)
+        .ok_or_else(|| TCError::bad_request("expected Table schema [[key, values], indices]"))?;
+
+    let (key, values) = pair(columns)
+        .ok_or_else(|| TCError::bad_request("expected Table schema columns [key, values]"))?;
+
+    Ok((
+        cast_column_list(&key, "key")?,
+        cast_column_list(&values, "value")?,
+        cast_index_list(indices)?,
+    ))
+}
+
+fn validate_schema<'a>(
+    key: &[Column],
+    values: &'a [Column],
+    indices: &[(String, Vec<Id>)],
+) -> Result<HashMap<&'a Id, &'a Column>, TCError> {
+    if key.is_empty() {
+        return Err(TCError::bad_request(
+            "table schema must have at least one key column",
+        ));
+    }
+
+    let mut names = HashSet::with_capacity(key.len() + values.len());
+    for column in key.iter().chain(values) {
+        if !names.insert(&column.name) {
+            return Err(tc_error::bad_request!(
+                "duplicate Table column {}",
+                column.name
+            ));
+        }
+    }
+
+    let value_columns: HashMap<_, _> = values.iter().map(|column| (&column.name, column)).collect();
+    let mut names = HashSet::with_capacity(indices.len());
+    for (name, columns) in indices {
+        validate_index_name(name).map_err(TCError::bad_request)?;
+        if !names.insert(name) {
+            return Err(tc_error::bad_request!("duplicate Table index name: {name}"));
+        }
+
+        let mut unique = HashSet::with_capacity(columns.len());
+        if columns.is_empty()
+            || columns
+                .iter()
+                .any(|column| !value_columns.contains_key(column) || !unique.insert(column))
+        {
+            return Err(tc_error::bad_request!(
+                "index {name} must declare unique value columns"
+            ));
+        }
+    }
+
+    Ok(value_columns)
+}
+
+pub(crate) fn normalize_row(row: &mut [Value], dtypes: &[ValueType]) -> Result<(), TCError> {
+    if row.len() != dtypes.len() {
+        return Err(TCError::bad_request(
+            "Table row does not match the schema width",
+        ));
+    }
+
+    for (i, (value, expected)) in row.iter_mut().zip(dtypes).enumerate() {
+        if !crate::decode::normalize_column(expected, value) {
+            return Err(invalid_column("row", i, expected, value));
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_column_values(
+    values: &[Value],
+    dtypes: &[ValueType],
+    kind: &str,
+) -> Result<(), TCError> {
+    for (i, (value, expected)) in values.iter().zip(dtypes).enumerate() {
+        if !expected.accepts(&value.class()) {
+            return Err(invalid_column(kind, i, expected, value));
+        }
+    }
+
+    Ok(())
+}
+
+fn invalid_column(kind: &str, i: usize, expected: &ValueType, value: &Value) -> TCError {
+    tc_error::bad_request!(
+        "{kind} column {i} expected {expected:?} but got {:?}",
+        value.class()
+    )
+}
+
+fn pair(value: Cow<'_, Value>) -> Option<(Cow<'_, Value>, Cow<'_, Value>)> {
+    match value {
+        Cow::Borrowed(Value::Tuple(fields)) => {
+            let [first, second] = fields.as_slice() else {
+                return None;
+            };
+
+            Some((Cow::Borrowed(first), Cow::Borrowed(second)))
+        }
+        Cow::Owned(Value::Tuple(fields)) => {
+            let [first, second]: [Value; 2] = fields.try_into().ok()?;
+            Some((Cow::Owned(first), Cow::Owned(second)))
+        }
+        _ => None,
+    }
+}
+
+fn cast_column_list(value: &Value, kind: &str) -> Result<Vec<Column>, TCError> {
     let Value::Tuple(columns) = value else {
         return Err(tc_error::bad_request!("expected Table {kind} column list"));
     };
 
     columns
-        .into_iter()
+        .iter()
         .map(|column| {
-            Column::try_cast_from(column, |column| {
-                tc_error::bad_request!("invalid Table {kind} column: {column:?}")
-            })
+            Column::parse(column)
+                .ok_or_else(|| tc_error::bad_request!("invalid Table {kind} column"))
         })
         .collect()
 }
 
-fn cast_index_list(value: Value) -> Result<Vec<(String, Vec<Id>)>, TCError> {
-    let indices = match value {
-        Value::None => return Ok(Vec::new()),
-        Value::Tuple(indices) => indices,
-        _ => return Err(tc_error::bad_request!("expected Table index list")),
+fn cast_index_list(value: Cow<'_, Value>) -> Result<Indices, TCError> {
+    match value {
+        Cow::Borrowed(Value::Tuple(indices)) => {
+            indices.iter().map(Cow::Borrowed).map(parse_index).collect()
+        }
+        Cow::Owned(Value::Tuple(indices)) => indices
+            .into_iter()
+            .map(Cow::Owned)
+            .map(parse_index)
+            .collect(),
+        Cow::Borrowed(Value::None) | Cow::Owned(Value::None) => Ok(Vec::new()),
+        _ => Err(TCError::bad_request("expected Table index list")),
+    }
+}
+
+fn parse_index(index: Cow<'_, Value>) -> Result<(String, Vec<Id>), TCError> {
+    let (name, columns) =
+        pair(index).ok_or_else(|| TCError::bad_request("expected Table index [name, columns]"))?;
+
+    let name = match name {
+        Cow::Borrowed(Value::String(name)) => name.clone(),
+        Cow::Owned(Value::String(name)) => name,
+        _ => return Err(TCError::bad_request("Table index name must be a string")),
     };
 
-    indices
-        .into_iter()
-        .map(|index| {
-            let (name, columns) = <(Value, Value)>::try_cast_from(index, |_| {
-                tc_error::bad_request!("expected Table index [name, columns]")
-            })?;
+    let columns = match columns.as_ref() {
+        Value::Tuple(columns) => columns.as_slice(),
+        column => std::slice::from_ref(column),
+    };
 
-            let Value::String(name) = name else {
-                return Err(tc_error::bad_request!("Table index name must be a string"));
+    let columns = columns
+        .iter()
+        .map(|column| {
+            let Value::String(column) = column else {
+                return Err(tc_error::bad_request!(
+                    "invalid columns for Table index {name}"
+                ));
             };
 
-            let columns = Vec::<Id>::try_cast_from(columns, |_| {
-                tc_error::bad_request!("invalid columns for Table index {name}")
-            })?;
-
-            Ok((name, columns))
+            column.parse().map_err(TCError::bad_request)
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+
+    Ok((name, columns))
+}
+
+impl<'en> en::IntoStream<'en> for TableSchema {
+    fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
+        Value::cast_from(self).into_stream(encoder)
+    }
 }
 
 impl CastFrom<TableSchema> for Value {
@@ -490,8 +591,28 @@ impl TryCastFrom<Value> for Column {
     }
 
     fn opt_cast_from(value: Value) -> Option<Self> {
-        let (name, dtype) = <(Id, ValueType)>::opt_cast_from(value)?;
-        Some(Column { name, dtype })
+        Self::parse(&value)
+    }
+}
+
+impl Column {
+    fn parse(value: &Value) -> Option<Self> {
+        let Value::Tuple(fields) = value else {
+            return None;
+        };
+
+        let [
+            Value::String(name),
+            dtype @ (Value::String(_) | Value::Link(_)),
+        ] = fields.as_slice()
+        else {
+            return None;
+        };
+
+        Some(Self {
+            name: name.parse().ok()?,
+            dtype: ValueType::opt_cast_from(dtype.clone())?,
+        })
     }
 }
 

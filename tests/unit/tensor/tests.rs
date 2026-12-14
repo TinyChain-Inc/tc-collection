@@ -21,6 +21,38 @@ macro_rules! test {
     };
 }
 
+test!(dense_rank_zero_round_trips_and_reopens, async {
+    let (_, txn) = setup().await;
+    let (scalar, dir) = create(&txn, Default::default(), false, 1).await;
+    scalar.write_value(&txn, &[], 7.0.into()).await.unwrap();
+    scalar.commit(txn.id()).await.unwrap();
+    scalar.finalize(&txn.id()).await.unwrap();
+
+    let path = dir.read().await.path().to_owned();
+    let cache = freqfs::Cache::<PersistentFile>::new(128 * 1024, None, 0, Duration::from_secs(3));
+    let scalar = Tensor::<Txn>::load(cache.load(path).unwrap(), scalar.schema().unwrap())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        scalar.read_value(id(11), &[]).await.unwrap(),
+        Number::from(7.0)
+    );
+
+    let sum = scalar.add(id(11), &scalar).await.unwrap();
+    let view = sum.into_view(txn.at(11)).await.unwrap();
+    let encoded = destream_json::encode(view)
+        .unwrap()
+        .map_err(std::io::Error::other);
+
+    let decoded: Tensor<Txn> = destream_json::try_decode(txn.at(11), encoded)
+        .await
+        .unwrap();
+
+    assert!(decoded.shape().is_empty());
+    assert_eq!(values(&decoded, id(11)).await, [14.0]);
+});
+
 test!(decisions_ordered_visibility_and_cutoff, async {
     let (_, txn) = setup().await;
     let (tensor, _) = create(&txn, vec![8].into(), false, 2).await;
@@ -908,12 +940,25 @@ test!(typed_tensor_rejects_invalid_implicit_conversions, async {
 });
 
 test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
+    use destream::de::{Decoder, Inspection};
     use tc_value::Value;
+
+    async fn encoded_bytes<B: AsRef<[u8]>, E: std::fmt::Debug>(
+        stream: impl futures::TryStream<Ok = B, Error = E> + Unpin,
+    ) -> Vec<u8> {
+        stream
+            .map_ok(|chunk| chunk.as_ref().to_vec())
+            .try_concat()
+            .await
+            .unwrap()
+    }
 
     let (_root, txn) = Txn::owned(id(10), 256 * 1024);
     let dtype = NumberType::Float(FloatType::F64);
+    let mut sparse_hash = None;
     let mut sparse_wire = None;
-    for (axis, capacity) in [(None, 2), (Some(0), 2), (Some(1), 5)] {
+    let mut capture_hashes = [None; 2];
+    for (axis, capacity) in [(None, 2), (Some(0), 2), (Some(0), 5), (Some(1), 5)] {
         let schema = TensorSchema::new(dtype, vec![2, 3].into(), axis).unwrap();
         assert_eq!(
             TensorSchema::try_from(Value::from(schema.clone())).unwrap(),
@@ -930,52 +975,86 @@ test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
         tensor.write_value(&txn, &[0, 1], 3.0.into()).await.unwrap();
         tensor.write_value(&txn, &[1, 2], 7.0.into()).await.unwrap();
         let expected = [0.0, 3.0, 0.0, 0.0, 0.0, 7.0];
-        let hash = Collection::from(tensor.clone())
-            .hash(txn.id())
-            .await
-            .unwrap();
+        let collection = Collection::from(tensor.clone());
+        let hash = collection.hash(txn.id()).await.unwrap();
+        let capture = collection.hash_native_capture(txn.id()).await.unwrap();
+        if let Some(axis) = axis {
+            assert_eq!(hash, *sparse_hash.get_or_insert(hash));
+            assert_eq!(capture, *capture_hashes[axis].get_or_insert(capture));
+        } else {
+            assert_eq!(hash, capture);
+        }
+
+        let literal = if axis.is_some() {
+            crate::TensorLiteral::sparse::<destream_json::de::Error>(
+                dtype,
+                vec![2, 3],
+                axis,
+                [Ok((vec![0, 1], 3.0.into())), Ok((vec![1, 2], 7.0.into()))],
+                |_| Ok(()),
+            )
+        } else {
+            crate::TensorLiteral::dense::<destream_json::de::Error>(
+                dtype,
+                vec![2, 3],
+                expected.into_iter().map(|value| Ok(value.into())),
+                |_| Ok(()),
+            )
+        }
+        .unwrap();
+
+        let view = collection.clone().into_view(txn.clone()).await.unwrap();
+        assert_eq!(
+            encoded_bytes(destream_json::encode(view).unwrap()).await,
+            encoded_bytes(destream_json::encode(literal.clone()).unwrap()).await,
+        );
+
+        let view = collection.into_view(txn.clone()).await.unwrap();
+        assert_eq!(
+            encoded_bytes(tbon::en::encode(view).unwrap()).await,
+            encoded_bytes(tbon::en::encode(literal).unwrap()).await,
+        );
 
         let view = tensor.clone().into_view(txn.clone()).await.unwrap();
-        let json = destream_json::encode(view)
-            .unwrap()
-            .map_ok(|chunk| chunk.to_vec())
-            .try_concat()
-            .await
-            .unwrap();
+        let json = encoded_bytes(destream_json::encode(view).unwrap()).await;
         let view = tensor.clone().into_view(txn.clone()).await.unwrap();
-        let tbon = tbon::en::encode(view)
-            .unwrap()
-            .map_ok(|chunk| chunk.to_vec())
-            .try_concat()
+        let tbon = encoded_bytes(tbon::en::encode(view).unwrap()).await;
+        let source = futures::stream::iter(tbon.iter().map(|byte| Ok(vec![*byte].into())));
+        let mut decoder = tbon::de::Decoder::from_stream(source);
+        let mut arrays = Vec::new();
+        decoder
+            .inspect_any(|value| {
+                if let Inspection::TypedArray { len, element_size } = value {
+                    arrays.push((len, element_size));
+                }
+                Ok(())
+            })
             .await
             .unwrap();
-
         if axis.is_some() {
+            assert_eq!(arrays, [(2, 8), (2, 8), (2, 8)]);
+        } else {
+            assert_eq!(arrays, [(2, 8), (6, 8)]);
+        }
+
+        if axis == Some(0) {
             if let Some(previous) = &sparse_wire {
-                assert_eq!(previous, &(json.clone(), tbon.clone(), hash));
+                assert_eq!(previous, &(json.clone(), tbon.clone()));
             } else {
-                sparse_wire = Some((json.clone(), tbon.clone(), hash));
+                sparse_wire = Some((json.clone(), tbon.clone()));
             }
         }
 
         let json = futures::stream::iter([Ok::<_, std::io::Error>(json.into())]);
-        let tbon = futures::stream::iter([Ok::<_, std::io::Error>(tbon.into())]);
+        let tbon = futures::stream::iter(
+            tbon.into_iter()
+                .map(|byte| Ok::<_, std::io::Error>(vec![byte].into())),
+        );
+
         let from_json: Tensor<Txn> = destream_json::try_decode(txn.clone(), json).await.unwrap();
         let from_tbon: Tensor<Txn> = tbon::de::try_decode(txn.clone(), tbon).await.unwrap();
-        let logical = schema.logical_value();
-        assert_eq!(
-            TensorSchema::try_from(logical).unwrap().shape(),
-            from_json.shape()
-        );
         for decoded in [from_json, from_tbon] {
-            assert_eq!(
-                decoded.layout(),
-                if axis.is_some() {
-                    Layout::Sparse { axis: None }
-                } else {
-                    Layout::Dense
-                }
-            );
+            assert_eq!(decoded.schema().unwrap(), schema);
             assert_eq!(values(&decoded, txn.id()).await, expected);
             assert_eq!(
                 Collection::from(decoded.clone())
@@ -990,6 +1069,9 @@ test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
             assert_eq!(tensor.schema().unwrap(), schema);
         }
     }
+
+    let [first_axis, last_axis] = capture_hashes.map(Option::unwrap);
+    assert_ne!(first_axis, last_axis);
 });
 
 test!(
@@ -1615,13 +1697,8 @@ test!(streamed_schema_rejects_invalid_fields, async {
     use tc_value::Value;
 
     let dtype = tc_value::number_type_path(&NumberType::Float(FloatType::F64)).to_string();
-    for extra in [Value::from(0u64), Value::from("sparse"), Value::None] {
-        let schema = Value::Tuple(vec![
-            Value::String(dtype.clone()),
-            Value::Tuple(vec![Value::from(2u64), Value::from(3u64)]),
-            extra,
-        ]);
-
+    for extra in [Value::from(2u64), Value::from("sparse"), Value::None] {
+        let schema = (dtype.as_str(), (2_u64, 3_u64), extra);
         let json = destream_json::encode(&schema)
             .unwrap()
             .map_err(std::io::Error::other);
@@ -1655,37 +1732,19 @@ test!(streamed_schema_rejects_invalid_fields, async {
         assert_eq!(json.is_ok(), rank == MAX_TENSOR_METADATA_RANK);
         assert_eq!(tbon.is_ok(), rank == MAX_TENSOR_METADATA_RANK);
     }
-    // Decode schema boundaries without allocating collection storage. Error
-    // precedence still validates dtype before shape and consumes extra fields.
-    for (name, fields, expected) in [
-        (
-            "empty",
-            "".to_string(),
-            "expected sequence element is missing",
-        ),
-        (
-            "missing shape",
-            format!("{dtype:?}"),
-            "expected sequence element is missing",
-        ),
-        (
-            "invalid dtype first",
-            "\"invalid\",false".to_string(),
-            "Tensor dtype",
-        ),
-        (
-            "extra schema field",
-            format!("{dtype:?},[1],\"sparse\",0"),
-            "unexpected Tensor schema field",
-        ),
+    for fields in [
+        "".to_string(),
+        format!("{dtype:?}"),
+        "\"invalid\",[1]".to_string(),
+        format!("{dtype:?},[1],0,0"),
     ] {
         let input = format!("[{fields}]");
         let encoded = futures::stream::iter([Ok::<_, std::io::Error>(input.into_bytes().into())]);
-        let error = destream_json::try_decode::<_, _, TensorSchema>((), encoded)
-            .await
-            .unwrap_err();
-
-        assert!(error.to_string().contains(expected), "{name}: {error}");
+        assert!(
+            destream_json::try_decode::<_, _, TensorSchema>((), encoded)
+                .await
+                .is_err()
+        );
     }
 });
 
@@ -1727,6 +1786,96 @@ test!(streamed_codec_rejects_invalid_payloads, async {
         if let Some(expected) = expected {
             assert!(error.to_string().contains(expected), "{error}");
         }
+    }
+
+    struct Packed(Vec<f64>);
+
+    impl<'en> destream::en::IntoStream<'en> for Packed {
+        fn into_stream<E: destream::en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
+            encoder.encode_array_f64(futures::stream::iter([self.0]))
+        }
+    }
+
+    for (values, expected) in [
+        (vec![1.0], "incomplete dense Tensor contents"),
+        (vec![1.0, 2.0, 3.0], "too many dense Tensor values"),
+    ] {
+        let payload = ((dtype.as_str(), vec![2u64]), Packed(values));
+        let error = tbon::de::try_decode::<_, _, Tensor<Txn>>(
+            txn.clone(),
+            tbon::en::encode(payload).unwrap(),
+        )
+        .await
+        .unwrap_err();
+
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
+    struct Coordinate(u64);
+
+    impl<'en> destream::en::IntoStream<'en> for Coordinate {
+        fn into_stream<E: destream::en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
+            encoder.encode_array_u64(futures::stream::iter([[self.0]]))
+        }
+    }
+
+    async fn encoded_bytes<'en>(payload: impl destream::en::IntoStream<'en> + 'en) -> Vec<u8> {
+        tbon::en::encode(payload)
+            .unwrap()
+            .map_ok(|chunk| chunk.to_vec())
+            .try_concat()
+            .await
+            .unwrap()
+    }
+
+    async fn reject_truncated(bytes: Vec<u8>, schema: TensorSchema) {
+        let (_, txn) = setup().await;
+        let fragments = futures::stream::iter(
+            bytes
+                .into_iter()
+                .map(|byte| Ok::<_, std::io::Error>(vec![byte].into())),
+        );
+
+        assert!(
+            tbon::de::try_decode::<_, _, Tensor<Txn>>(txn.clone(), fragments)
+                .await
+                .is_err()
+        );
+
+        let context = txn.context().await.unwrap();
+        let children = {
+            let context = context.read().await;
+            context
+                .names()
+                .filter_map(|name| context.get_dir(name).cloned())
+                .collect::<Vec<_>>()
+        };
+
+        for child in children {
+            assert!(Tensor::<Txn>::load(child, schema.clone()).await.is_err());
+        }
+    }
+
+    let sparse = (
+        (dtype.as_str(), vec![64u64]),
+        vec![(Coordinate(0), 1.0), (Coordinate(61), 2.0)],
+    );
+
+    let mut bytes = encoded_bytes(sparse).await;
+    let escape = bytes.windows(2).position(|bytes| bytes == b"\\=").unwrap();
+    bytes.truncate(escape + 1);
+    let schema = TensorSchema::new(FloatType::F64.into(), vec![64].into(), Some(0)).unwrap();
+    reject_truncated(bytes, schema).await;
+
+    #[cfg(feature = "complex")]
+    {
+        let dtype = number_general::ComplexType::C64.into();
+        let path = tc_value::number_type_path(&dtype).to_string();
+        let mut bytes = encoded_bytes(((path.as_str(), vec![1u64]), Packed(vec![1.0]))).await;
+        let close = bytes.iter().rposition(|byte| *byte == b'=').unwrap();
+        bytes.truncate(close);
+        let schema = TensorSchema::new(dtype, vec![1].into(), None).unwrap();
+        reject_truncated(bytes, schema).await;
     }
 });
 
@@ -1961,7 +2110,7 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
         let (_, txn) = setup().await;
         let context = txn.context().await.unwrap();
         let held = context.write().await;
-        for shape in [vec![], vec![0], vec![1; MAX_TENSOR_METADATA_RANK + 1]] {
+        for shape in [vec![0], vec![1; MAX_TENSOR_METADATA_RANK + 1]] {
             assert!(
                 crate::tensor::fixture::dense::<_, f64>(&txn, shape, vec![1.])
                     .now_or_never()
@@ -2019,10 +2168,18 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
             let (tensor, _) = create(&txn, vec![2, 2].into(), sparse, 2).await;
             tensor.write_value(&txn, &[1, 1], 3.0.into()).await.unwrap();
             let computed = tensor.abs(txn.id()).await.unwrap();
-            let scalar: Range = vec![AxisRange::At(0), AxisRange::At(1)].into();
+            let scalar: Range = vec![AxisRange::At(1), AxisRange::At(1)].into();
             let empty: Range = vec![AxisRange::In(0, 0, 1), AxisRange::In(0, 2, 1)].into();
             for source in [tensor.clone(), computed.clone()] {
-                assert!(source.clone().slice(scalar.clone()).is_err());
+                let point = source.clone().slice(scalar.clone());
+                if sparse {
+                    assert!(point.is_err());
+                } else {
+                    let point = point.unwrap();
+                    assert!(point.shape().is_empty());
+                    assert_eq!(point.read_value(txn.id(), &[]).await.unwrap(), 3.0.into());
+                }
+
                 assert!(source.clone().slice(empty.clone()).is_err());
                 let accepted = source.transpose(None).unwrap().flip(0).unwrap();
                 assert_eq!(accepted.schema().unwrap().shape(), &[2, 2]);

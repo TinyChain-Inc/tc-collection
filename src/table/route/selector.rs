@@ -1,4 +1,4 @@
-//! Selector parsing: `KeyOrRange` and `cast_into_range`.
+//! Parse Table keys and ranges for the route handlers.
 //!
 //! Ports the v1 `KeyOrRange` and `cast_into_range` helpers that decode a
 //! request `Value` into an All / Key / Range selector for a table.
@@ -21,7 +21,7 @@ use super::super::TableSchema;
 ///
 /// Ported from v1 `KeyOrRange`.
 #[derive(Debug)]
-pub(crate) enum KeyOrRange {
+pub(super) enum KeyOrRange {
     All,
     Key(Vec<Value>),
     Range(Range<Id, Value>),
@@ -36,7 +36,7 @@ impl KeyOrRange {
     ///
     /// Matches v1 parse order: range check (all elements are column-bound
     /// pairs) comes before the key-arity check.
-    pub(crate) fn try_from_value(schema: &TableSchema, value: Value) -> TCResult<Self> {
+    pub(super) fn try_from_value(schema: &TableSchema, value: Value) -> TCResult<Self> {
         let columns = schema.primary().columns();
 
         match value {
@@ -66,7 +66,7 @@ impl KeyOrRange {
 /// `(column_name, bound)` pairs.  If a bound is itself a 2-tuple it is
 /// interpreted as `(lower, upper)` tagged bounds; otherwise it
 /// is an equality match.
-pub(crate) fn cast_into_range(schema: &TableSchema, value: Value) -> TCResult<Range<Id, Value>> {
+pub(super) fn cast_into_range(schema: &TableSchema, value: Value) -> TCResult<Range<Id, Value>> {
     let tuple = match value {
         Value::Tuple(tuple) => tuple,
         Value::None => return Ok(Range::default()),

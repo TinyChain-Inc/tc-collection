@@ -18,7 +18,6 @@ struct Count<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct IsEmpty<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct Slice<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct Insert<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
-struct Delete<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 
 impl<S, Txn> tc_ir::Route<S> for BTree<Txn>
 where
@@ -34,7 +33,6 @@ where
                 "is_empty" => Some(Box::new(IsEmpty(self))),
                 "slice" => Some(Box::new(Slice(self))),
                 "insert" => Some(Box::new(Insert(self))),
-                "delete" => Some(Box::new(Delete(self))),
                 _ => None,
             },
             _ => None,
@@ -115,7 +113,7 @@ where
             Box::pin(async move {
                 self.0
                     .slice_from_key(S::from(key))
-                    .map(|view| S::from(Collection::BTree(Box::new(view))))
+                    .map(|view| S::from(Collection::from(view)))
             })
         }))
     }
@@ -212,9 +210,7 @@ where
         Some(Box::new(move |_txn, key| {
             Box::pin(async move {
                 let (bounds, reverse) = slice_bounds_from_state(S::from(key))?;
-                Ok(S::from(Collection::BTree(Box::new(
-                    self.0.slice(bounds, reverse),
-                ))))
+                Ok(S::from(Collection::from(self.0.slice(bounds, reverse))))
             })
         }))
     }
@@ -238,34 +234,6 @@ where
                 self.0
                     .persistent()?
                     .insert_row(txn, row_from_state(row, "BTree row")?)
-                    .await
-                    .map_err(|error| {
-                        let error = txn.storage_error(error);
-                        if error.requires_recovery() {
-                            error
-                        } else {
-                            TCError::bad_request(error)
-                        }
-                    })
-            })
-        }))
-    }
-}
-
-impl<'a, S, Txn> tc_ir::Handler<'a, S> for Delete<'a, Txn>
-where
-    S: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
-{
-    fn delete<'txn>(self: Box<Self>) -> Option<tc_ir::DeleteHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key| {
-            Box::pin(async move {
-                self.0
-                    .persistent()?
-                    .delete_row(txn, row_from_state(S::from(key), "BTree row")?)
                     .await
                     .map_err(|error| {
                         let error = txn.storage_error(error);

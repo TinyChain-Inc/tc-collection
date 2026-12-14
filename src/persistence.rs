@@ -9,7 +9,7 @@ use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use collate::{Collate, OverlapsRange};
 use tc_error::TCResult;
-use tc_ir::TxnId;
+use tc_ir::{Id, TxnId};
 use txn_lock::semaphore::{PermitRead, PermitWrite, Semaphore};
 
 pub(crate) mod storage;
@@ -22,13 +22,31 @@ pub(crate) trait NativeDelta {
     fn units(&self) -> impl Future<Output = io::Result<u64>> + Send;
 }
 
+#[derive(Clone, Debug)]
+struct Version {
+    /// The transaction in a receipt, or the last transaction covered by a run.
+    through: TxnId,
+    id: Id,
+    units: u64,
+}
+
+impl Version {
+    fn check_units(&self, units: u64) -> TCResult<()> {
+        if units == self.units {
+            Ok(())
+        } else {
+            Err(freqfs::IntegrityError::invalid_data("native version size mismatch").into())
+        }
+    }
+}
+
 struct State<D> {
     // None records a committed decision without allocating an empty delta. Its
     // presence still prevents late writes and makes repeated commit idempotent.
     committed: BTreeMap<TxnId, Option<Arc<D>>>,
     pending: BTreeMap<TxnId, Arc<D>>,
     finalized: Option<TxnId>,
-    compacted: Vec<(storage::Version, Arc<D>)>,
+    compacted: Vec<(Version, Arc<D>)>,
     replaying: Option<TxnId>,
     failed: bool,
 }
@@ -118,7 +136,7 @@ impl<D> Versions<D> {
     {
         let (finalized, runs) = store.frontier().await?;
         let mut ids = std::collections::BTreeSet::new();
-        let mut check_id = |version: &storage::Version| -> TCResult<()> {
+        let mut check_id = |version: &Version| -> TCResult<()> {
             if ids.insert(version.id.clone()) {
                 Ok(())
             } else {
@@ -362,7 +380,7 @@ impl<D> Versions<D> {
                 if units != 0 {
                     temporary.insert(allocation.id().clone(), allocation.clone());
                     runs.push((
-                        storage::Version {
+                        Version {
                             through: newer.through,
                             id: allocation.id().clone(),
                             units,
