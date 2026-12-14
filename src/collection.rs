@@ -149,13 +149,6 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         }
     }
 
-    pub fn key_width(&self) -> Option<usize> {
-        match self {
-            Self::Table(table) => Some(table.schema().key().len()),
-            _ => None,
-        }
-    }
-
     pub fn schema(&self) -> tc_error::TCResult<CollectionSchema> {
         match self {
             Self::BTree(view) => Ok(CollectionSchema::BTree(view.schema().clone())),
