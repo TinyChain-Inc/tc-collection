@@ -89,15 +89,6 @@ impl<Txn: StorageContext> fmt::Debug for Tensor<Txn> {
 }
 
 impl<Txn: StorageContext> Tensor<Txn> {
-    /// Retain the source transaction's readable expression for an admitted
-    /// consumer transaction. The result owns the source snapshot and is read-only.
-    pub async fn retain_read(&self, source: &Txn, consumer: &Txn) -> TCResult<Self> {
-        Ok(dispatch!(@wrap self, value => TensorAccess::computed(
-            value.expression(source.id()).await?,
-            consumer.id(),
-        )))
-    }
-
     pub(crate) async fn hash_semantic(&self, id: TxnId) -> TCResult<(TensorSchema, Sha256Hash)> {
         let schema = self.schema()?;
         if schema.is_sparse() {

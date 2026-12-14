@@ -141,14 +141,6 @@ impl<Txn: crate::StorageContext> Collection<Txn> {
         }
     }
 
-    /// Retain transaction-bound expressions for a native consumer.
-    pub async fn retain_read(&self, source: &Txn, consumer: &Txn) -> tc_error::TCResult<Self> {
-        match self {
-            Self::Tensor(tensor) => tensor.retain_read(source, consumer).await.map(Self::Tensor),
-            collection => Ok(collection.clone()),
-        }
-    }
-
     pub fn class(&self) -> crate::CollectionType {
         match self {
             Self::BTree(_) => crate::BTreeType.into(),
