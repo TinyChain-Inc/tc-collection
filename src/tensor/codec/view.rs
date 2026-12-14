@@ -62,7 +62,10 @@ impl<'en> en::IntoStream<'en> for TensorView {
 
 impl TensorView {
     /// Open a cursor over the logical elements of this view.
-    pub fn into_elements(self, check: impl Fn() -> TCResult<()> + Send + 'static) -> TensorItems {
+    pub(crate) fn into_elements(
+        self,
+        check: impl Fn() -> TCResult<()> + Send + 'static,
+    ) -> TensorItems {
         let Schema { dtype, shape, axis } = self.schema;
         match self.contents {
             Contents::Dense(blocks) => TensorItems::dense(

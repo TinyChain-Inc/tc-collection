@@ -11,6 +11,7 @@ use crate::{
 };
 
 mod encode;
+pub mod projection;
 
 /// A fresh, transaction-consistent view of a collection's schema and logical rows.
 pub struct RowView<S> {
@@ -18,40 +19,11 @@ pub struct RowView<S> {
     rows: BoxStream<'static, TCResult<Value>>,
 }
 
-impl<S> RowView<S> {
-    /// Stream the logical rows while retaining the view's read guards.
-    pub fn into_rows(self) -> BoxStream<'static, TCResult<Value>> {
-        self.rows
-    }
-}
-
 /// The terminal view of a collection. Route execution returns `Collection`, not this type.
 pub enum CollectionView {
     BTree(RowView<BTreeSchema>),
     Table(RowView<TableSchema>),
     Tensor(NativeTensorView),
-}
-
-impl CollectionView {
-    /// Stream BTree or Table rows with the Table's primary-key width, if present.
-    pub fn into_rows(self) -> TCResult<(Option<usize>, BoxStream<'static, TCResult<Value>>)> {
-        match self {
-            Self::BTree(view) => Ok((None, view.into_rows())),
-            Self::Table(view) => Ok((Some(view.schema.key().len()), view.into_rows())),
-            Self::Tensor(_) => Err(TCError::bad_request("expected a BTree or Table result")),
-        }
-    }
-
-    /// Open the logical elements of a Tensor view.
-    pub fn into_tensor(
-        self,
-        check: impl Fn() -> TCResult<()> + Send + 'static,
-    ) -> TCResult<crate::TensorItems> {
-        match self {
-            Self::Tensor(view) => Ok(view.into_elements(check)),
-            _ => Err(TCError::bad_request("expected a Tensor result")),
-        }
-    }
 }
 
 impl<Txn> IntoView for Collection<Txn>

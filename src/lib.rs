@@ -29,10 +29,8 @@ pub use persistence::storage::CollectionMetadata;
 pub use persistent_file::{CollectionFile, CollectionNode, PersistentFile};
 pub use route::CollectionState;
 pub use table::Table;
-pub use tensor::{
-    TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder,
-};
-pub use view::CollectionView;
+pub use tensor::{TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder};
+pub use view::{CollectionView, projection};
 
 /// Host-local allocation for fresh literals and independent transaction-local values.
 ///
