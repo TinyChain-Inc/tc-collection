@@ -347,11 +347,11 @@ named version directories beneath this delegated owner. Commit synchronizes that
 directory before publishing a receipt keyed by the unchanged protocol TxnId.
 Physical version names have no transaction-ordering meaning.
 
-Loading strictly validates the descriptor, required native structures and indexes,
-referenced version identities, and their recorded sizes. It reconstructs the
-finalized frontier and committed visibility directly. Only after successful
-validation may it reclaim unreachable versions and obsolete receipts. Old layouts
-are rejected; recreate development data instead of migrating it.
+Publication metadata identifies a root descriptor or a commit receipt by record
+kind. Loading strictly validates the descriptor, required native structures and
+indexes, referenced version identities, and their recorded sizes. It reconstructs
+the finalized frontier and committed visibility directly. Only after successful
+validation may it reclaim unreachable versions and obsolete receipts.
 
 Finalization keeps chronological compacted runs with strictly decreasing size
 classes, measured by native delta entries or covered Tensor blocks. Adjacent
@@ -489,8 +489,7 @@ later.
 
 Native trees mutate individual blocks while constructing an unpublished delta.
 Collection publishes that native delta immutably rather than changing a reachable
-tree in place. Native copying and loading retain corruption checks. Development fixtures from earlier
-layouts must be recreated; no migration reader or fallback is provided.
+tree in place. Native copying and loading retain corruption checks.
 
 Explicit materializations may accelerate access but are not an independent source
 of canonical history. Collection code must deterministically apply the ordered
@@ -534,10 +533,8 @@ Read Tensor metadata with keyless `GET` on `dtype`, `shape`, `ndim`, or
 Native sparse nodes use `b-tree` framing and fensor's bounded typed row codec.
 See the [fensor native storage contract](https://github.com/TinyChain-Inc/fensor/blob/main/DESIGN.md#native-storage-and-sources).
 Collection file adapters own dtype tags and byte-format selection, and delegate
-node payloads directly. The legacy packed-byte sparse node tags are retired.
-Stores written with those tags require recreation from logical Tensor values.
-Public Tensor encoding streams logical coordinates and values through its
-transaction-consistent view; it exposes no native storage fields.
+node payloads directly. Public Tensor encoding streams logical coordinates
+and values through its transaction-consistent view without native storage fields.
 fensor supplies ordered sparse contents from indexed candidates or from bounded
 logical requests. Both use the same stream representation for view preparation.
 
@@ -678,8 +675,7 @@ extra fields are consumed and validated before rejection. This does not change T
 transaction visibility, block coverage, or finalization. Delta copying and
 finalization share the same bounded replacement traversal.
 
-Tensor metadata describes one native storage format with no format-version field
-or migration reader. Strict loading rejects malformed or extra metadata fields.
+Strict loading rejects malformed or extra Tensor metadata fields.
 Payload adapters buffer
 codec chunks with bounded working memory and flush before `FileSave` returns;
 the transactional owner supplies durability through construction and lifecycle.
@@ -750,9 +746,7 @@ b-table delegates selected-index row ordering to it. Table obtains its full-row
 overlay comparator and guarded batches from b-table. Both use the same native
 index selection, column mapping, and direction.
 
-Existing indexes whose order depends on the former equal-norm grouping must be
-recreated; strict loading rejects incompatible order. There is no migration or
-compatibility reader.
+Strict loading rejects indexes whose stored keys are out of order.
 
 Each Table delta retains the pre-transaction row in deletes and the final row in
 inserts. Repeated mutations preserve the original row, including deletion followed
