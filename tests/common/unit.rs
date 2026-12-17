@@ -48,10 +48,8 @@ pub fn load_roots(root: &Path) -> (freqfs::DirLock<PersistentFile>, TestTxn) {
 }
 
 #[tokio::test]
-async fn transaction_fixture_isolates_equal_ids_and_shared_subcontexts() {
+async fn transaction_fixture_isolates_equal_ids_and_fresh_allocations() {
     use tc_ir::Transaction;
-
-    use crate::StorageContext;
 
     let id = tensor::id(10);
     let (left_root, left) = TestTxn::owned(id, DEFAULT_CACHE_BYTES);
@@ -60,13 +58,13 @@ async fn transaction_fixture_isolates_equal_ids_and_shared_subcontexts() {
 
     assert_ne!(left_root.as_ref().as_ref(), right_root.as_ref().as_ref());
     assert_eq!(left.id(), right.id());
-    let first = left.subcontext_unique().context().await.unwrap();
-    let second = left.clone().subcontext_unique().context().await.unwrap();
+    let first = left.create_dir().await.unwrap();
+    let second = left.clone().create_dir().await.unwrap();
     first.write().await.create_dir("first".into()).unwrap();
     assert!(second.read().await.get_dir("first").is_none());
     assert!(
         right
-            .context()
+            .create_dir()
             .await
             .unwrap()
             .read()

@@ -14,7 +14,7 @@ use crate::StorageContext;
 
 pub struct TensorView {
     schema: Schema,
-    contents: Contents<SparseElements>,
+    contents: Contents<'static, SparseElements>,
 }
 
 impl<Txn: StorageContext> IntoView for Tensor<Txn> {

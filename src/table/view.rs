@@ -2,13 +2,12 @@
 use std::fmt;
 
 use b_table::{Range, Row};
-use collate::CollateRef;
-use futures::TryStreamExt;
+use futures::{TryStreamExt, stream};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, TxnId};
 use tc_value::{Value, ValueCollator};
 
-use super::stream::{Projection, Rows};
+use super::stream::Rows;
 use super::{PersistentTable, Table, TableSchema};
 
 #[derive(Clone)]
@@ -49,6 +48,7 @@ impl<Txn: crate::StorageContext> TableSlice<Txn> {
     }
 
     fn slice(&self, range: Range<Id, Value>, order: &[Id], reverse: bool) -> TCResult<Self> {
+        let range = self.schema().validate_range(range)?;
         let range = self
             .range
             .intersection(range, &ValueCollator::default())
@@ -75,7 +75,7 @@ impl<Txn: crate::StorageContext> TableSlice<Txn> {
 
     pub(super) async fn rows(&self, id: TxnId) -> TCResult<Rows> {
         self.table
-            .rows(id, self.range.clone(), &self.order, self.reverse)
+            .rows_in_validated_range(id, self.range.clone(), &self.order, self.reverse)
             .await
     }
 }
@@ -102,7 +102,7 @@ impl<Txn: crate::StorageContext> Limited<Txn> {
 pub struct Selection<Txn: crate::StorageContext> {
     source: Box<Table<Txn>>,
     schema: TableSchema,
-    projection: Projection,
+    projection: Vec<usize>,
 }
 
 impl<Txn: crate::StorageContext> Selection<Txn> {
@@ -154,45 +154,54 @@ impl<Txn: crate::StorageContext> crate::CopyFrom<&Table<Txn>> for PersistentTabl
             }
         }
 
-        let target = PersistentTable::unpublished(dir, source.schema().clone()).await?;
-
+        // Compare adjacent rows before moving them into the destination. Native
+        // upsert detects repeated primary keys even across a collation tie.
         let mut rows = source.rows(txn.id()).await?;
-        let collator = b_tree::RangeCollator::new(tc_value::ValueCollator::default());
+        let first = rows.try_next().await?;
         let key_len = source.schema().key().len();
-        if let Some(mut previous) = rows.try_next().await? {
-            while let Some(row) = rows.try_next().await? {
-                let previous_key = &previous[..key_len];
-                let key = &row[..key_len];
-                let tied = collator.cmp_ref(previous_key, key).is_eq();
-                if previous_key == key || (tied && target.contains_literal_key(key).await?) {
-                    return Err(freqfs::IntegrityError::invalid_data(
-                        "ambiguous Table primary key during copying",
-                    )
-                    .into());
-                }
+        let collator = b_tree::RangeCollator::new(ValueCollator::default());
+        let ordered = stream::try_unfold((first, rows), move |(previous, mut rows)| async move {
+            let Some(previous) = previous else {
+                return Ok(None);
+            };
 
-                if collator.cmp_keys(&previous, &row).is_gt() {
-                    return Err(TCError::bad_request(
-                        "cannot materialize Table rows outside canonical key order",
-                    ));
-                }
-
-                let completed = std::mem::replace(&mut previous, row);
-                target.load_literal_row(completed.into_vec()).await?;
+            let next = rows.try_next().await?;
+            if next.as_ref().is_some_and(|row| {
+                previous[..key_len] != row[..key_len] && collator.cmp_keys(&previous, row).is_gt()
+            }) {
+                return Err(TCError::bad_request(
+                    "cannot materialize Table rows outside canonical key order",
+                ));
             }
 
-            target.load_literal_row(previous.into_vec()).await?;
-        }
+            Ok(Some((previous.into_vec(), (next, rows))))
+        });
 
-        target.finish_creation().await?;
-        Ok(target)
+        // Copying polls the source scan inside a native destination write
+        // pipeline. Keep the combined future out of its caller's stack frame.
+        Box::pin(Self::from_rows(
+            dir,
+            source.schema().clone(),
+            ordered,
+            |inserted| {
+                if inserted {
+                    Ok(())
+                } else {
+                    Err(freqfs::IntegrityError::invalid_data(
+                        "ambiguous Table primary key during copying",
+                    )
+                    .into())
+                }
+            },
+        ))
+        .await
     }
 }
 
 impl<Txn: crate::StorageContext> Table<Txn> {
     pub fn slice(&self, range: Range<Id, Value>, order: &[Id], reverse: bool) -> TCResult<Self> {
         match self {
-            Self::File(table) => Ok(table.slice(range, order, reverse)),
+            Self::File(table) => table.slice(range, order, reverse),
             Self::Slice(view) => view.slice(range, order, reverse).map(Self::Slice),
             Self::Selection(view) => {
                 for column in range.inner().keys().chain(order) {

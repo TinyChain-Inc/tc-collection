@@ -2,9 +2,10 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fmt,
+    ops::Bound,
 };
 
-use b_table::{IndexSchema, Schema, validate_index_name};
+use b_table::{ColumnRange, IndexSchema, Range, Schema, validate_index_name};
 use b_tree::Schema as BTreeSchema;
 use destream::en;
 use hr_id::Id;
@@ -12,7 +13,6 @@ use safecast::{CastFrom, TryCastFrom};
 use tc_error::TCError;
 use tc_value::{Value, ValueType};
 
-use super::stream::Projection;
 use crate::btree::StorageConfig;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -186,10 +186,6 @@ impl TableSchema {
         &self.indices
     }
 
-    pub fn column_count(&self) -> usize {
-        self.key.len() + self.values.len()
-    }
-
     pub fn storage(&self) -> &StorageConfig {
         self.primary.storage()
     }
@@ -210,20 +206,80 @@ impl TableSchema {
             )
     }
 
-    pub(super) fn project(&self, columns: Vec<Id>) -> Result<(Self, Projection), TCError> {
-        for column in &columns {
-            if !self.columns().any(|name| name == column) {
-                return Err(tc_error::not_found!("column not found: {column}"));
+    // Resolve column positions once, before streaming the selected rows.
+    pub(super) fn validate_updates(
+        &self,
+        updates: tc_ir::Map<Value>,
+    ) -> Result<Vec<(usize, Value)>, TCError> {
+        if updates.is_empty() {
+            return Err(tc_error::bad_request!(
+                "expected at least one updated column"
+            ));
+        }
+
+        updates
+            .into_iter()
+            .map(|(name, mut value)| {
+                let i = self
+                    .values
+                    .iter()
+                    .position(|column| *column == name)
+                    .ok_or_else(|| tc_error::bad_request!("expected a value column, got {name}"))?;
+
+                let dtype = &self.primary.column_types[self.key.len() + i];
+                if !crate::decode::normalize_column(dtype, &mut value) {
+                    return Err(invalid_column("value", i, dtype, &value));
+                }
+
+                Ok((i, value))
+            })
+            .collect()
+    }
+
+    pub(super) fn validate_range(
+        &self,
+        range: Range<Id, Value>,
+    ) -> Result<Range<Id, Value>, TCError> {
+        let mut columns = range.into_inner();
+        for (name, bound) in &mut columns {
+            let i = self
+                .columns()
+                .position(|column| column == name)
+                .ok_or_else(|| tc_error::not_found!("column not found: {name}"))?;
+
+            let dtype = &self.primary.column_types[i];
+            let check = |value: &mut Value| {
+                if crate::decode::normalize_column(dtype, value) {
+                    Ok(())
+                } else {
+                    Err(invalid_column("bound", i, dtype, value))
+                }
+            };
+
+            match bound {
+                ColumnRange::Eq(value) => check(value)?,
+                ColumnRange::In((lower, upper)) => {
+                    for end in [lower, upper] {
+                        if let Bound::Included(value) | Bound::Excluded(value) = end {
+                            check(value)?;
+                        }
+                    }
+                }
             }
         }
 
-        for key in &self.key {
-            if !columns.contains(key) {
-                return Err(tc_error::bad_request!(
-                    "Table selection must include key column {key}"
-                ));
-            }
-        }
+        Ok(columns.into())
+    }
+
+    pub(super) fn project(&self, columns: Vec<Id>) -> Result<(Self, Vec<usize>), TCError> {
+        let projection = columns
+            .iter()
+            .map(|column| {
+                self.columns()
+                    .position(|name| name == column)
+                    .ok_or_else(|| tc_error::not_found!("column not found: {column}"))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         if !columns.starts_with(&self.key) {
             return Err(TCError::bad_request(
@@ -231,21 +287,11 @@ impl TableSchema {
             ));
         }
 
-        let mut unique = HashSet::with_capacity(columns.len());
-        for column in &columns {
-            if !unique.insert(column) {
-                return Err(tc_error::bad_request!(
-                    "duplicate Table selection column {column}"
-                ));
-            }
-        }
-
-        drop(unique);
-        let projection = Projection::new(self, &columns);
+        // The projected schema checks uniqueness before the stream moves any fields.
         let mut selected: Vec<Column> = columns
             .into_iter()
-            .zip(projection.indices())
-            .map(|(name, index)| Column {
+            .zip(&projection)
+            .map(|(name, &index)| Column {
                 name,
                 dtype: self.primary.column_types[index].clone(),
             })
@@ -279,7 +325,7 @@ impl Schema for TableSchema {
         &self.indices
     }
 
-    fn validate_key(&self, key: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
+    fn validate_key(&self, mut key: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
         if key.len() != self.key.len() {
             return Err(tc_error::bad_request!(
                 "key arity {} does not match schema key arity {}",
@@ -289,11 +335,11 @@ impl Schema for TableSchema {
         }
 
         let key_types = &self.primary.column_types[..self.key.len()];
-        validate_column_values(&key, key_types, "key")?;
+        validate_column_values(&mut key, key_types, "key")?;
         Ok(key)
     }
 
-    fn validate_values(&self, values: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
+    fn validate_values(&self, mut values: Vec<Value>) -> Result<Vec<Value>, Self::Error> {
         if values.len() != self.values.len() {
             return Err(tc_error::bad_request!(
                 "value arity {} does not match schema value arity {}",
@@ -303,7 +349,7 @@ impl Schema for TableSchema {
         }
 
         let value_types = &self.primary.column_types[self.key.len()..];
-        validate_column_values(&values, value_types, "value")?;
+        validate_column_values(&mut values, value_types, "value")?;
         Ok(values)
     }
 }
@@ -420,22 +466,16 @@ pub(crate) fn normalize_row(row: &mut [Value], dtypes: &[ValueType]) -> Result<(
         ));
     }
 
-    for (i, (value, expected)) in row.iter_mut().zip(dtypes).enumerate() {
-        if !crate::decode::normalize_column(expected, value) {
-            return Err(invalid_column("row", i, expected, value));
-        }
-    }
-
-    Ok(())
+    validate_column_values(row, dtypes, "row")
 }
 
 fn validate_column_values(
-    values: &[Value],
+    values: &mut [Value],
     dtypes: &[ValueType],
     kind: &str,
 ) -> Result<(), TCError> {
-    for (i, (value, expected)) in values.iter().zip(dtypes).enumerate() {
-        if !expected.accepts(&value.class()) {
+    for (i, (value, expected)) in values.iter_mut().zip(dtypes).enumerate() {
+        if !crate::decode::normalize_column(expected, value) {
             return Err(invalid_column(kind, i, expected, value));
         }
     }

@@ -41,7 +41,10 @@ macro_rules! reduce_handler {
             {
                 Some(Box::new(move |txn, mut params| {
                     Box::pin(async move {
-                        let axes = optional(&mut params, "axes").map(axes).transpose()?;
+                        let rank = self.0.shape().len() as u64;
+                        let axes = optional(&mut params, "axes")
+                            .map(|value| axes(value, |axis| axis_bound(axis, rank)))
+                            .transpose()?;
                         let keepdims = reduce::keepdims(&mut params)?;
                         no_parameters(&params)?;
                         Ok(reduce::reduction(self.0.$method(txn.id(), axes, keepdims).await?))

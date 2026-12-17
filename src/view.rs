@@ -26,6 +26,32 @@ pub enum CollectionView {
     Tensor(NativeTensorView),
 }
 
+impl<Txn: crate::StorageContext> Collection<Txn> {
+    /// Iterate BTree elements or Table primary keys in view order. The source
+    /// remains reserved for reading until completion, failure, or cancellation.
+    pub async fn into_items(self, txn: Txn) -> TCResult<BoxStream<'static, TCResult<Value>>> {
+        match self {
+            Self::BTree(tree) => tree.items(txn).await,
+            Self::Table(table) => {
+                let width = table.schema().key().len();
+                let rows = table
+                    .rows(txn.id())
+                    .await
+                    .map_err(|err| txn.storage_error(err))?;
+
+                Ok(rows
+                    .map(move |row| {
+                        let mut key = row.map_err(|err| txn.storage_error(err.into()))?;
+                        key.truncate(width);
+                        Ok(Value::Tuple(key.into_vec()))
+                    })
+                    .boxed())
+            }
+            Self::Tensor(_) => Err(TCError::bad_request("cannot iterate a Tensor in for_each")),
+        }
+    }
+}
+
 impl<Txn> IntoView for Collection<Txn>
 where
     Txn: crate::StorageContext + 'static,
@@ -42,20 +68,15 @@ where
     }
 }
 
-impl<Txn: crate::StorageContext> IntoView for BTree<Txn> {
-    type Txn = Txn;
-
-    type View = RowView<BTreeSchema>;
-
-    async fn into_view(self, txn: Txn) -> TCResult<Self::View> {
-        let schema = self.schema().clone();
-        let unary = schema.columns().len() == 1;
+impl<Txn: crate::StorageContext> BTree<Txn> {
+    async fn items(&self, txn: Txn) -> TCResult<BoxStream<'static, TCResult<Value>>> {
+        let unary = self.schema().columns().len() == 1;
         let keys = self
             .keys(txn.id())
             .await
             .map_err(|error| txn.storage_error(error))?;
 
-        let rows = keys
+        Ok(keys
             .map_stream(|stream| {
                 stream
                     .map(move |row| {
@@ -70,15 +91,23 @@ impl<Txn: crate::StorageContext> IntoView for BTree<Txn> {
                     })
                     .boxed()
             })
-            .boxed();
+            .boxed())
+    }
+}
 
+impl<Txn: crate::StorageContext> IntoView for BTree<Txn> {
+    type Txn = Txn;
+    type View = RowView<BTreeSchema>;
+
+    async fn into_view(self, txn: Txn) -> TCResult<Self::View> {
+        let schema = self.schema().clone();
+        let rows = self.items(txn).await?;
         Ok(RowView { schema, rows })
     }
 }
 
 impl<Txn: crate::StorageContext> IntoView for Table<Txn> {
     type Txn = Txn;
-
     type View = RowView<TableSchema>;
 
     async fn into_view(self, txn: Txn) -> TCResult<Self::View> {

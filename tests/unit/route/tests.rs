@@ -8,7 +8,7 @@ use pathlink::PathSegment;
 use safecast::TryCastFrom;
 use tc_error::TCError;
 use tc_ir::{Scalar, Transact, Transaction};
-use tc_value::Value;
+use tc_value::{Value, class::NativeClass};
 
 use super::*;
 use crate::btree::{BTree, BTreeColumnSchema};
@@ -103,13 +103,6 @@ impl CollectionState for TestState {
                 "expected tuple, found {}",
                 std::any::type_name_of_val(&other)
             ))),
-        }
-    }
-
-    fn into_map(self) -> TCResult<Map<Self>> {
-        match self {
-            Self::Map(values) => Ok(values),
-            _ => Err(TCError::bad_request("expected map")),
         }
     }
 
@@ -233,22 +226,17 @@ async fn native_materialization_and_cold_hash_preserve_schema_and_contents() {
             .unwrap();
 
             let txn = TestTxn::fresh(1);
-            let (path, key, value) = match kind {
-                0 => (
-                    vec![segment("insert")],
-                    Value::None,
-                    Value::Tuple(vec![7_u64.into()]),
-                ),
+            let (key, value) = match kind {
+                0 => (Value::None, Value::from(7_u64)),
                 1 => (
-                    vec![segment("insert")],
                     Value::Tuple(vec![1_u64.into()]),
                     Value::Tuple(vec![7_u64.into()]),
                 ),
-                _ => (vec![], Value::Tuple(vec![0_u64.into()]), Value::from(7_f64)),
+                _ => (Value::Tuple(vec![0_u64.into()]), Value::from(7_f64)),
             };
 
             source
-                .put(&txn, &path, Scalar::from(key), TestState::from(value))
+                .put(&txn, &[], Scalar::from(key), TestState::from(value))
                 .await
                 .unwrap();
 
@@ -420,20 +408,20 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
             };
             let f64_type = number_general::FloatType::F64.into();
             let key = TestState::Tuple(vec![dtype(f64_type), shape()]);
-            let value = crate::tensor::Tensor::from_literal(&txn, key, literal())
-                .await
-                .unwrap();
+            let value = load_tensor(&txn, key, literal()).await.unwrap();
 
             assert_eq!(value.read_value(txn.id(), &[1]).await.unwrap(), 2.0.into());
-            let key = TestState::Tuple(vec![dtype(number_general::UIntType::U8.into()), shape()]);
+            let key = TestState::Tuple(vec![
+                dtype(number_general::UIntType::U8.into()),
+                shape(),
+                0_u64.into(),
+            ]);
             let entries = TestState::Tuple(vec![TestState::Tuple(vec![
                 TestState::Tuple(vec![0_u64.into()]),
                 256_u64.into(),
             ])]);
 
-            let error = crate::tensor::Tensor::from_literal(&txn, key, entries)
-                .await
-                .unwrap_err();
+            let error = load_tensor(&txn, key, entries).await.unwrap_err();
 
             assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
             for fields in [
@@ -445,7 +433,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                 ],
                 vec![dtype(f64_type), shape()],
             ] {
-                let error = crate::tensor::Tensor::from_literal(
+                let error = load_tensor(
                     &txn,
                     TestState::Tuple(fields),
                     TestState::Tuple(vec![1_u64.into()]),
@@ -458,23 +446,19 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
 
             let key = TestState::Tuple(vec![dtype(f64_type), TestState::Tuple(vec![])]);
             let literal_value = TestState::Tuple(vec![7_u64.into()]);
-            let scalar = crate::tensor::Tensor::from_literal(&txn, key, literal_value)
-                .await
-                .unwrap();
+            let scalar = load_tensor(&txn, key, literal_value).await.unwrap();
 
             assert!(scalar.shape().is_empty());
             assert_eq!(scalar.read_value(txn.id(), &[]).await.unwrap(), 7.0.into());
 
-            let key = TestState::Tuple(vec![dtype(f64_type), shape()]);
+            let key = TestState::Tuple(vec![dtype(f64_type), shape(), 0_u64.into()]);
 
             let entries = TestState::Tuple(vec![TestState::Tuple(vec![
                 TestState::Tuple(vec![1_u64.into()]),
                 TestState::from(Value::Number(2.5.into())),
             ])]);
 
-            let sparse = crate::tensor::Tensor::from_literal(&txn, key, entries)
-                .await
-                .unwrap();
+            let sparse = load_tensor(&txn, key, entries).await.unwrap();
 
             assert_eq!(sparse.schema().unwrap().sparse_axis(), Some(0));
             assert_eq!(sparse.read_value(txn.id(), &[0]).await.unwrap(), 0.0.into());
@@ -505,9 +489,7 @@ async fn tensor_route_rejects_unknown_path_and_invalid_shape() {
                     shape(),
                 ]);
 
-                let complex = crate::tensor::Tensor::from_literal(&txn, key, literal())
-                    .await
-                    .unwrap();
+                let complex = load_tensor(&txn, key, literal()).await.unwrap();
 
                 let params = [(
                     "r".parse().unwrap(),
@@ -582,7 +564,9 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
     };
 
     let all = (Bound::Unbounded, Bound::Unbounded);
-    let selected = owner.slice((Bound::Included(2_u64.into()), Bound::Unbounded), false);
+    let selected = owner
+        .slice((Bound::Included(2_u64.into()), Bound::Unbounded), false)
+        .unwrap();
     assert!(
         !selected
             .contains_row(txn.id(), &[1_u64.into()])
@@ -599,15 +583,19 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
 
     let views = [
         *full.clone(),
-        full.slice(all.clone(), false),
-        owner.slice(all.clone(), false),
-        owner.slice(all.clone(), true).slice(all, false),
+        full.slice(all.clone(), false).unwrap(),
+        owner.slice(all.clone(), false).unwrap(),
+        owner
+            .slice(all.clone(), true)
+            .unwrap()
+            .slice(all, false)
+            .unwrap(),
         selected,
     ];
 
     let owner = Collection::BTree(Box::new(owner));
     for view in views {
-        let insert = tc_ir::Route::<TestState>::route(&view, &[segment("insert")])
+        let insert = tc_ir::Route::<TestState>::route(&view, &[])
             .unwrap()
             .put()
             .unwrap();
@@ -642,13 +630,9 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
         assert!(owner.restore(&txn, &view).await.is_err());
     }
 
-    let copied = BTree::copy_from(
-        &txn,
-        txn.subcontext_unique().context().await.unwrap(),
-        &full,
-    )
-    .await
-    .unwrap();
+    let copied = BTree::copy_from(&txn, txn.create_dir().await.unwrap(), &full)
+        .await
+        .unwrap();
 
     copied.insert_row(&txn, vec![4_u64.into()]).await.unwrap();
 
@@ -660,27 +644,51 @@ async fn btree_returned_views_cannot_mutate_or_drive_owner_lifecycle() {
     assert_eq!(owner.count(txn.id()).await.unwrap(), 3);
 }
 
+async fn load_tensor(
+    txn: &TestTxn,
+    schema: TestState,
+    contents: TestState,
+) -> TCResult<Tensor<TestTxn>> {
+    let key = TestState::Tuple(vec![schema, contents]).into_scalar()?;
+    tc_ir::Public::<TestState>::get(&crate::TensorType, txn, &crate::TensorType.path()[1..], key)
+        .await?
+        .into_tensor()
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn tensor_literals_and_streams_reject_the_same_noncanonical_inputs() {
+async fn tensor_constructors_and_streams_reject_the_same_noncanonical_inputs() {
     Box::pin(async {
         let (_root, txn) = crate::test::tensor::setup().await;
         let dtype = tc_value::number_type_path(&number_general::UIntType::U8.into()).to_string();
-        for (dtype, dim, contents) in [
-            (dtype.as_str(), Value::from(1u64), vec![Value::from("1")]),
-            (dtype.as_str(), Value::from(1.0), vec![Value::from(1u64)]),
+        for (dtype, dim, axis, contents) in [
             (
                 dtype.as_str(),
                 Value::from(1u64),
+                None,
+                vec![Value::from("1")],
+            ),
+            (
+                dtype.as_str(),
+                Value::from(1.0),
+                None,
+                vec![Value::from(1u64)],
+            ),
+            (
+                dtype.as_str(),
+                Value::from(1u64),
+                Some(Value::from(0u64)),
                 vec![Value::Tuple(vec![
                     Value::Tuple(vec![Value::from(0.0)]),
                     Value::from(1u64),
                 ])],
             ),
-            ("u8", Value::from(1u64), vec![Value::from(1u64)]),
+            ("u8", Value::from(1u64), None, vec![Value::from(1u64)]),
         ] {
-            let metadata = Value::Tuple(vec![Value::from(dtype), Value::Tuple(vec![dim])]);
+            let mut fields = vec![Value::from(dtype), Value::Tuple(vec![dim])];
+            fields.extend(axis);
+            let metadata = Value::Tuple(fields);
             let contents = Value::Tuple(contents);
-            let error = crate::tensor::Tensor::from_literal(
+            let error = load_tensor(
                 &txn,
                 TestState::from(metadata.clone()),
                 TestState::from(contents.clone()),
@@ -840,9 +848,27 @@ async fn tensor_handlers_reject_unused_parameters() {
             assert_eq!(result.as_number(), Some(10.0.into()));
         }
 
-        for keepdims in [false, true] {
+        for axes in [
+            Value::Tuple(vec![1_u64.into(), (-1_i64).into()]),
+            Value::from(-3_i64),
+            Value::from(2_u64),
+        ] {
+            let params = [("axes".parse().unwrap(), TestState::from(axes))]
+                .into_iter()
+                .collect();
+            let error = Route::<TestState>::route(&tensor, &[segment("sum")])
+                .unwrap()
+                .post()
+                .unwrap()(&txn, params)
+            .await
+            .unwrap_err();
+
+            assert_eq!(error.code(), tc_error::ErrorKind::BadRequest);
+        }
+
+        for (axis, keepdims) in [(0_i64, false), (-2, true)] {
             let params = [
-                ("axes".parse().unwrap(), TestState::from(0_u64)),
+                ("axes".parse().unwrap(), TestState::from(Value::from(axis))),
                 (
                     "keepdims".parse().unwrap(),
                     TestState::from(Value::from(keepdims)),
@@ -953,10 +979,9 @@ async fn restoration_uses_one_semantic_schema_rule() {
         }];
 
         let schema = BTreeSchema::try_from(columns.clone()).unwrap();
-        let raw =
-            BTree::<TestTxn>::create(txn.subcontext_unique().context().await.unwrap(), schema)
-                .await
-                .unwrap();
+        let raw = BTree::<TestTxn>::create(txn.create_dir().await.unwrap(), schema)
+            .await
+            .unwrap();
 
         let target = raw.clone();
         let mismatches = [
@@ -973,12 +998,11 @@ async fn restoration_uses_one_semantic_schema_rule() {
         for column in mismatches {
             let columns = vec![column];
             let schema = BTreeSchema::try_from(columns.clone()).unwrap();
-            let source =
-                BTree::<TestTxn>::create(txn.subcontext_unique().context().await.unwrap(), schema)
-                    .await
-                    .unwrap();
+            let source = BTree::<TestTxn>::create(txn.create_dir().await.unwrap(), schema)
+                .await
+                .unwrap();
 
-            let context = txn.context().await.unwrap();
+            let context = txn.workspace().await.unwrap();
             let held = context.write().await;
             let error = Collection::BTree(Box::new(target.clone()))
                 .restore(&txn, &Collection::BTree(Box::new(source)))
@@ -1008,12 +1032,9 @@ async fn restoration_uses_one_semantic_schema_rule() {
         )
         .unwrap();
 
-        let source = BTree::<TestTxn>::create(
-            txn.subcontext_unique().context().await.unwrap(),
-            source_schema,
-        )
-        .await
-        .unwrap();
+        let source = BTree::<TestTxn>::create(txn.create_dir().await.unwrap(), source_schema)
+            .await
+            .unwrap();
 
         source.insert_row(&later, vec![5_u64.into()]).await.unwrap();
 
@@ -1050,12 +1071,10 @@ async fn restoration_uses_one_semantic_schema_rule() {
             StorageConfig::default(),
         );
 
-        let target = PersistentTable::<TestTxn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema.clone(),
-        )
-        .await
-        .unwrap();
+        let target =
+            PersistentTable::<TestTxn>::try_new(txn.create_dir().await.unwrap(), schema.clone())
+                .await
+                .unwrap();
 
         for schema in [
             table_schema(
@@ -1077,14 +1096,12 @@ async fn restoration_uses_one_semantic_schema_rule() {
                 StorageConfig::default(),
             ),
         ] {
-            let source = PersistentTable::<TestTxn>::try_new(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-            )
-            .await
-            .unwrap();
+            let source =
+                PersistentTable::<TestTxn>::try_new(txn.create_dir().await.unwrap(), schema)
+                    .await
+                    .unwrap();
 
-            let context = txn.context().await.unwrap();
+            let context = txn.workspace().await.unwrap();
             let held = context.write().await;
             let error = Collection::from(target.clone())
                 .restore(&txn, &Collection::from(source))
@@ -1113,12 +1130,10 @@ async fn restoration_uses_one_semantic_schema_rule() {
             },
         );
 
-        let source = PersistentTable::<TestTxn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            source_schema,
-        )
-        .await
-        .unwrap();
+        let source =
+            PersistentTable::<TestTxn>::try_new(txn.create_dir().await.unwrap(), source_schema)
+                .await
+                .unwrap();
 
         source
             .upsert_row(&later, vec![1_u64.into()], vec![8_u64.into()])
@@ -1145,13 +1160,9 @@ async fn restoration_uses_one_semantic_schema_rule() {
         for target_axis in [None, Some(0), Some(1)] {
             let dtype = NumberType::Float(number_general::FloatType::F64);
             let schema = TensorSchema::new(dtype, vec![2, 3].into(), target_axis).unwrap();
-            let target = crate::tensor::fixture::create(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-                2,
-            )
-            .await
-            .unwrap();
+            let target = crate::tensor::fixture::create(txn.create_dir().await.unwrap(), schema, 2)
+                .await
+                .unwrap();
 
             for source_axis in [None, Some(0), Some(1)] {
                 if source_axis.is_some() == target_axis.is_some() {
@@ -1159,15 +1170,12 @@ async fn restoration_uses_one_semantic_schema_rule() {
                 }
 
                 let schema = TensorSchema::new(dtype, vec![2, 3].into(), source_axis).unwrap();
-                let source = crate::tensor::fixture::create(
-                    txn.subcontext_unique().context().await.unwrap(),
-                    schema,
-                    3,
-                )
-                .await
-                .unwrap();
+                let source =
+                    crate::tensor::fixture::create(txn.create_dir().await.unwrap(), schema, 3)
+                        .await
+                        .unwrap();
 
-                let context = txn.context().await.unwrap();
+                let context = txn.workspace().await.unwrap();
                 let held = context.write().await;
                 let error = Collection::from(target.clone())
                     .restore(&txn, &Collection::from(source))
@@ -1190,13 +1198,9 @@ async fn restoration_uses_one_semantic_schema_rule() {
             }
 
             let schema = TensorSchema::new(dtype, vec![2, 3].into(), target_axis).unwrap();
-            let source = crate::tensor::fixture::create(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-                3,
-            )
-            .await
-            .unwrap();
+            let source = crate::tensor::fixture::create(txn.create_dir().await.unwrap(), schema, 3)
+                .await
+                .unwrap();
 
             source
                 .write_value(&later, &[1, 2], 9.0.into())
@@ -1231,7 +1235,7 @@ async fn concrete_views_preserve_error_policy_and_release_sources() {
     Box::pin(async {
         for table in [false, true] {
             let txn = TestTxn::fresh(1);
-            let dir = txn.subcontext_unique().context().await.unwrap();
+            let dir = txn.create_dir().await.unwrap();
             let dtype = ValueType::Number(NumberType::Number);
             let schema = if table {
                 CollectionSchema::Table(
@@ -1497,12 +1501,9 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
                     .unwrap(),
             ),
         ] {
-            let owner = Collection::<TestTxn>::create(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-            )
-            .await
-            .unwrap();
+            let owner = Collection::<TestTxn>::create(txn.create_dir().await.unwrap(), schema)
+                .await
+                .unwrap();
 
             let write = async |id, key: u64| {
                 let writer = txn.with_id(id);
@@ -1542,7 +1543,8 @@ async fn collection_lifecycle_preserves_owner_and_view_semantics() {
 
             let view = match &owner {
                 Collection::BTree(tree) => Collection::BTree(Box::new(
-                    tree.slice((Bound::Unbounded, Bound::Unbounded), false),
+                    tree.slice((Bound::Unbounded, Bound::Unbounded), false)
+                        .unwrap(),
                 )),
                 Collection::Table(table) => Collection::from(table.read_view()),
                 Collection::Tensor(tensor) => Collection::from(tensor.clone().into_read_only()),

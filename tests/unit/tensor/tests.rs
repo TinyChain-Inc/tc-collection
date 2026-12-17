@@ -370,7 +370,7 @@ test!(transformed_views_cannot_regain_mutation_authority, async {
         }
         let copied = crate::tensor::Tensor::copy_from(
             &txn,
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             &tensor.clone().into_read_only(),
         )
         .await
@@ -793,13 +793,9 @@ test!(copy_restore_and_hash_ignore_physical_layout, async {
         right_collection.hash(txn.id()).await.unwrap()
     );
 
-    let copy = crate::tensor::Tensor::copy_from(
-        &txn,
-        txn.subcontext_unique().context().await.unwrap(),
-        &left,
-    )
-    .await
-    .unwrap();
+    let copy = crate::tensor::Tensor::copy_from(&txn, txn.create_dir().await.unwrap(), &left)
+        .await
+        .unwrap();
 
     left.fill(&txn, 0.0.into()).await.unwrap();
     assert_eq!(
@@ -816,11 +812,9 @@ test!(
     async {
         let (_, txn) = setup().await;
         let layout = Layout::Sparse { axis: Some(0) };
-        let store = crate::persistence::storage::Store::create(
-            txn.subcontext_unique().context().await.unwrap(),
-        )
-        .await
-        .unwrap();
+        let store = crate::persistence::storage::Store::create(txn.create_dir().await.unwrap())
+            .await
+            .unwrap();
         let native = fensor::Tensor::<PersistentFile, f64>::from_sparse_elements(
             store.base().clone(),
             fensor::TensorSchema::new(NumberType::Float(FloatType::F64), vec![2, 3].into())
@@ -856,7 +850,7 @@ test!(
         ];
 
         for (source, expected_layout) in cases {
-            let dir = txn.subcontext_unique().context().await.unwrap();
+            let dir = txn.create_dir().await.unwrap();
             let copy = crate::tensor::Tensor::copy_from(&txn, dir.clone(), &source)
                 .await
                 .unwrap();
@@ -889,13 +883,9 @@ test!(
             .transpose(None)
             .unwrap();
 
-        let copy = crate::tensor::Tensor::copy_from(
-            &txn,
-            txn.subcontext_unique().context().await.unwrap(),
-            &view,
-        )
-        .await
-        .unwrap();
+        let copy = crate::tensor::Tensor::copy_from(&txn, txn.create_dir().await.unwrap(), &view)
+            .await
+            .unwrap();
         drop(view);
         source
             .write_value(&txn, &[1, 4096], 3.0.into())
@@ -941,7 +931,31 @@ test!(typed_tensor_rejects_invalid_implicit_conversions, async {
 
 test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
     use destream::de::{Decoder, Inspection};
+    use destream::en::{Encoder, IntoStream};
     use tc_value::Value;
+    use tc_value::class::NativeClass;
+
+    #[derive(Clone)]
+    struct Input(Value, Vec<Value>);
+
+    impl<'en> IntoStream<'en> for Input {
+        fn into_stream<E: Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
+            struct Payload(Input);
+
+            impl<'en> IntoStream<'en> for Payload {
+                fn into_stream<E: Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
+                    let Input(schema, rows) = self.0;
+                    crate::CollectionType::from(crate::TensorType).encode_rows(
+                        schema,
+                        futures::stream::iter(rows.into_iter().map(Ok)),
+                        encoder,
+                    )
+                }
+            }
+
+            encoder.collect_map([(crate::TensorType.path(), Payload(self))])
+        }
+    }
 
     async fn encoded_bytes<B: AsRef<[u8]>, E: std::fmt::Debug>(
         stream: impl futures::TryStream<Ok = B, Error = E> + Unpin,
@@ -965,7 +979,7 @@ test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
             schema
         );
         let tensor = crate::tensor::fixture::create::<Txn>(
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             schema.clone(),
             capacity,
         )
@@ -985,34 +999,32 @@ test!(dense_and_sparse_codecs_preserve_semantic_schema, async {
             assert_eq!(hash, capture);
         }
 
-        let literal = if axis.is_some() {
-            crate::TensorLiteral::sparse::<destream_json::de::Error>(
-                dtype,
-                vec![2, 3],
-                axis,
-                [Ok((vec![0, 1], 3.0.into())), Ok((vec![1, 2], 7.0.into()))],
-                |_| Ok(()),
-            )
+        let rows = if axis.is_some() {
+            [([0u64, 1], 3.0), ([1, 2], 7.0)]
+                .into_iter()
+                .map(|(coord, value)| {
+                    Value::Tuple(vec![
+                        Value::Tuple(coord.into_iter().map(Value::from).collect()),
+                        Value::from(value),
+                    ])
+                })
+                .collect()
         } else {
-            crate::TensorLiteral::dense::<destream_json::de::Error>(
-                dtype,
-                vec![2, 3],
-                expected.into_iter().map(|value| Ok(value.into())),
-                |_| Ok(()),
-            )
-        }
-        .unwrap();
+            expected.into_iter().map(Value::from).collect()
+        };
+
+        let input = Input(schema.clone().into(), rows);
 
         let view = collection.clone().into_view(txn.clone()).await.unwrap();
         assert_eq!(
             encoded_bytes(destream_json::encode(view).unwrap()).await,
-            encoded_bytes(destream_json::encode(literal.clone()).unwrap()).await,
+            encoded_bytes(destream_json::encode(input.clone()).unwrap()).await,
         );
 
         let view = collection.into_view(txn.clone()).await.unwrap();
         assert_eq!(
             encoded_bytes(tbon::en::encode(view).unwrap()).await,
-            encoded_bytes(tbon::en::encode(literal).unwrap()).await,
+            encoded_bytes(tbon::en::encode(input).unwrap()).await,
         );
 
         let view = tensor.clone().into_view(txn.clone()).await.unwrap();
@@ -1124,13 +1136,9 @@ test!(
         let shape = vec![last + 1, 11];
         let schema =
             TensorSchema::new(FloatType::F64.into(), shape.clone().into(), Some(0)).unwrap();
-        let source = crate::tensor::fixture::create(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema,
-            4,
-        )
-        .await
-        .unwrap();
+        let source = crate::tensor::fixture::create(txn.create_dir().await.unwrap(), schema, 4)
+            .await
+            .unwrap();
         let (target, dir) = create(&txn, shape.into(), true, 4).await;
         let schema = target.schema().unwrap();
         let restore = txn.at(11);
@@ -1373,13 +1381,10 @@ test!(all_real_dtypes_evaluate_stream_and_roundtrip, async {
     for dtype in dtypes {
         for sparse in [false, true] {
             let schema = TensorSchema::new(dtype, vec![2, 2].into(), sparse.then_some(1)).unwrap();
-            let tensor = crate::tensor::fixture::create::<Txn>(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-                2,
-            )
-            .await
-            .unwrap();
+            let tensor =
+                crate::tensor::fixture::create::<Txn>(txn.create_dir().await.unwrap(), schema, 2)
+                    .await
+                    .unwrap();
 
             tensor.write_value(&txn, &[0, 0], 2u8.into()).await.unwrap();
             tensor.write_value(&txn, &[1, 1], 3u8.into()).await.unwrap();
@@ -1480,13 +1485,11 @@ test!(
                 sparse.then_some(0),
             )
             .unwrap();
-            let tensor = crate::tensor::fixture::create::<Txn>(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-                1,
-            )
-            .await
-            .unwrap();
+
+            let tensor =
+                crate::tensor::fixture::create::<Txn>(txn.create_dir().await.unwrap(), schema, 1)
+                    .await
+                    .unwrap();
             tensor
                 .write_value(&txn, &[0], Complex32::new(1.0, 2.0).into())
                 .await
@@ -1842,7 +1845,7 @@ test!(streamed_codec_rejects_invalid_payloads, async {
                 .is_err()
         );
 
-        let context = txn.context().await.unwrap();
+        let context = txn.workspace().await.unwrap();
         let children = {
             let context = context.read().await;
             context
@@ -2108,7 +2111,7 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
         use tc_value::Value;
 
         let (_, txn) = setup().await;
-        let context = txn.context().await.unwrap();
+        let context = txn.workspace().await.unwrap();
         let held = context.write().await;
         for shape in [vec![0], vec![1; MAX_TENSOR_METADATA_RANK + 1]] {
             assert!(
@@ -2211,11 +2214,9 @@ async fn tensor_metadata_boundaries_reject_unrepresentable_results() {
 async fn restoration_normalizes_scalar_sparse_layouts() {
     Box::pin(async {
         let (_, txn) = setup().await;
-        let store = crate::persistence::storage::Store::create(
-            txn.subcontext_unique().context().await.unwrap(),
-        )
-        .await
-        .unwrap();
+        let store = crate::persistence::storage::Store::create(txn.create_dir().await.unwrap())
+            .await
+            .unwrap();
 
         let native = fensor::Tensor::<PersistentFile, f64>::from_sparse_elements(
             store.base().clone(),

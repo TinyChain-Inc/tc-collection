@@ -15,9 +15,9 @@ use tc_value::NumberType;
 
 use crate::StorageContext;
 pub use access::TensorAccess;
+pub(crate) use codec::encode_rows;
 pub use codec::{
-    TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder,
-    TensorView,
+    DenseBlock, TensorHeader, TensorItem, TensorItems, TensorReader, TensorRowDecoder, TensorView,
 };
 pub(crate) use schema::MAX_TENSOR_METADATA_RANK;
 pub use schema::TensorSchema;

@@ -1,9 +1,10 @@
-use std::sync::Arc;
+use std::{ops::Bound, sync::Arc};
 
 use b_tree::Schema;
 use destream::{de, en};
 use safecast::{CastFrom, TryCastFrom};
 use tc_error::{TCError, TCResult};
+use tc_ir::Scalar;
 use tc_value::{Value, ValueType};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -107,11 +108,29 @@ pub(crate) fn validate_columns(columns: &[BTreeColumnSchema]) -> TCResult<()> {
 pub(crate) fn normalize_row(columns: &[BTreeColumnSchema], row: &mut Value) -> TCResult<()> {
     let key = match (columns.len(), row) {
         (1, value) => std::slice::from_mut(value),
-        (arity, Value::Tuple(values)) if arity == values.len() => values,
+        (_, Value::Tuple(values)) => values,
         (arity, _) => {
             return Err(tc_error::bad_request!("BTree keys must have arity {arity}"));
         }
     };
+
+    normalize_key(columns, key)
+}
+
+pub(super) fn key_fields(row: Value, width: usize, unwrap_singleton: bool) -> Vec<Value> {
+    match row {
+        Value::Tuple(fields) if width != 1 || unwrap_singleton => fields,
+        value => vec![value],
+    }
+}
+
+pub(super) fn normalize_key(columns: &[BTreeColumnSchema], key: &mut [Value]) -> TCResult<()> {
+    if key.len() != columns.len() {
+        return Err(tc_error::bad_request!(
+            "BTree keys must have arity {}",
+            columns.len()
+        ));
+    }
 
     for (i, (value, column)) in key.iter_mut().zip(columns).enumerate() {
         if !crate::decode::normalize_column(&column.dtype, value) {
@@ -169,6 +188,27 @@ impl BTreeSchema {
             storage,
             columns: Arc::new(columns),
         })
+    }
+
+    pub(super) fn validate_range(&self, bounds: &mut (Bound<Value>, Bound<Value>)) -> TCResult<()> {
+        let column = &self.columns[0];
+        for end in [&mut bounds.0, &mut bounds.1] {
+            if let Bound::Included(value) | Bound::Excluded(value) = end
+                && !crate::decode::normalize_column(&column.dtype, value)
+            {
+                return Err(invalid_column(0, value, column));
+            }
+        }
+
+        Ok(())
+    }
+
+    pub(super) fn row(&self, row: Scalar) -> TCResult<Vec<Value>> {
+        let value = Value::try_cast_from(row, |_| TCError::bad_request("expected a BTree row"))?;
+        let mut key = key_fields(value, self.len(), self.columns[0].dtype != ValueType::Tuple);
+
+        normalize_key(self.columns(), &mut key)?;
+        Ok(key)
     }
 
     pub fn columns(&self) -> &[BTreeColumnSchema] {

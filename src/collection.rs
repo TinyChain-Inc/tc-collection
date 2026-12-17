@@ -1,10 +1,12 @@
 use async_hash::{Digest, Hash, SequenceHash, Sha256};
-use futures::{TryStream, TryStreamExt};
+use futures::{Stream, StreamExt, TryStream, TryStreamExt};
 use safecast::{CastFrom, TryCastFrom};
+use tc_error::{TCError, TCResult};
 use tc_ir::{Sha256Hash, Transact, TxnId, Typed};
 use tc_value::{Value, class::NativeClass};
 
 use crate::{
+    CollectionType,
     btree::{BTree, BTreeSchema},
     route::CollectionState,
     table::{PersistentTable, Table},
@@ -120,25 +122,41 @@ impl<Txn: crate::StorageContext> From<Table<Txn>> for Collection<Txn> {
 }
 
 impl<Txn: crate::StorageContext> Collection<Txn> {
-    /// Construct a fresh row collection from a logical schema and semantic rows.
+    /// Construct a fresh collection from its schema and a pull-driven stream.
     pub async fn from_rows(
         txn: &Txn,
-        class: crate::CollectionType,
+        class: CollectionType,
         schema: Value,
-        rows: impl futures::Stream<Item = tc_error::TCResult<Value>> + Send,
-    ) -> tc_error::TCResult<Self> {
+        rows: impl Stream<Item = TCResult<Value>> + Send,
+    ) -> TCResult<Self> {
         match class {
-            crate::CollectionType::BTree(_) => {
+            CollectionType::BTree(_) => {
                 let schema = BTreeSchema::try_from(schema)?;
-                BTree::from_rows(txn, schema, rows).await.map(Self::from)
+                BTree::from_values(txn, schema, rows).await.map(Self::from)
             }
-            crate::CollectionType::Table(_) => {
-                Table::from_rows(txn, schema, rows).await.map(Self::from)
-            }
-            crate::CollectionType::Tensor(_) => Err(tc_error::TCError::bad_request(
-                "expected typed Tensor contents",
-            )),
+            CollectionType::Table(_) => Table::from_values(txn, schema, rows).await.map(Self::from),
+            CollectionType::Tensor(_) => Tensor::from_rows(txn, schema, rows).await.map(Self::from),
         }
+    }
+
+    pub(crate) async fn rows(
+        &self,
+        txn_id: TxnId,
+    ) -> TCResult<impl Stream<Item = TCResult<Vec<Value>>> + Send> {
+        let rows = match self {
+            Self::BTree(tree) => tree.keys(txn_id).await?.boxed(),
+            Self::Table(table) => table
+                .rows(txn_id)
+                .await?
+                .map_ok(|row| row.into_vec())
+                .map_err(TCError::from)
+                .boxed(),
+            Self::Tensor(_) => {
+                return Err(TCError::bad_request("expected a BTree or Table source"));
+            }
+        };
+
+        Ok(rows)
     }
 
     pub fn class(&self) -> crate::CollectionType {

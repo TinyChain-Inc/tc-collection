@@ -69,7 +69,7 @@ async fn primary_reads() {
         let native = b_table::TableLock::create(
             schema,
             ValueCollator::default(),
-            txn.context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
         )
         .await
         .unwrap();
@@ -158,7 +158,7 @@ async fn tied_keys() {
                 inner: ValueCollator::default(),
                 comparisons: count.clone(),
             },
-            txn.context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
         )
         .await
         .unwrap();
@@ -244,7 +244,7 @@ async fn tensor_history() {
         .unwrap();
 
         let tensor =
-            crate::tensor::fixture::create::<TestTxn>(txn.context().await.unwrap(), schema, 1)
+            crate::tensor::fixture::create::<TestTxn>(txn.create_dir().await.unwrap(), schema, 1)
                 .await
                 .unwrap();
 

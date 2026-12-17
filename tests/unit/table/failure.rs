@@ -2,7 +2,7 @@ use futures::TryStreamExt;
 use tc_error::TCResult;
 use tc_ir::{Transact, Transaction, TxnId};
 
-use super::{Delta, PersistentTable, Range, TableFile, TableSchema, upsert};
+use super::{Delta, PersistentTable, Range, TableSchema, upsert};
 use crate::btree::StorageConfig;
 use crate::table::Column;
 use crate::test::tensor::{Txn, setup};
@@ -28,10 +28,9 @@ async fn immutable_access_does_not_wait_for_transaction_state() {
     )
     .unwrap();
 
-    let table =
-        PersistentTable::<Txn>::try_new(txn.subcontext_unique().context().await.unwrap(), schema)
-            .await
-            .unwrap();
+    let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+        .await
+        .unwrap();
 
     let alias = table.clone();
     let (sender, receiver) = std::sync::mpsc::sync_channel(1);
@@ -71,14 +70,11 @@ async fn selected_delta_baseline_and_scan_setup_survive_finalized_workspace_clea
         )
         .unwrap();
 
-        let table = PersistentTable::<Txn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema,
-        )
-        .await
-        .unwrap();
+        let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+            .await
+            .unwrap();
 
-        let writes = txn.subcontext("writes");
+        let writes = Txn::new(txn.id(), txn.create_dir().await.unwrap());
         table
             .upsert_row(&writes, vec![1u64.into()], vec!["original".into()])
             .await
@@ -110,7 +106,7 @@ async fn selected_delta_baseline_and_scan_setup_survive_finalized_workspace_clea
         observed.try_recv().unwrap();
         table.finalize(&txn.id()).await.unwrap();
         writes
-            .context()
+            .workspace()
             .await
             .unwrap()
             .write()
@@ -136,7 +132,6 @@ async fn selected_delta_baseline_and_scan_setup_survive_finalized_workspace_clea
 
         let rows: Vec<_> = table
             .visible_rows(snapshot, b_table::Range::default(), &[], false)
-            .await
             .unwrap()
             .try_collect()
             .await
@@ -191,10 +186,9 @@ async fn before_after_deltas_preserve_indexes_ties_and_repeated_changes() {
     )
     .unwrap();
 
-    let table =
-        PersistentTable::<Txn>::try_new(txn.subcontext_unique().context().await.unwrap(), schema)
-            .await
-            .unwrap();
+    let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+        .await
+        .unwrap();
 
     let a = Value::from(Number::from(Complex::from([4f64, 3.])));
     let b = Value::from(Number::from(Complex::from([3f64, 4.])));
@@ -300,7 +294,7 @@ async fn before_after_deltas_preserve_indexes_ties_and_repeated_changes() {
     let hash = collection.hash(writer.id()).await.unwrap();
     let copy = crate::table::PersistentTable::copy_from(
         &writer,
-        writer.subcontext_unique().context().await.unwrap(),
+        writer.create_dir().await.unwrap(),
         &Table::from(table.clone()),
     )
     .await
@@ -348,12 +342,9 @@ async fn interrupted_table_mutation_is_discarded_by_rollback() {
             )
             .unwrap();
 
-            let table = PersistentTable::<Txn>::try_new(
-                txn.subcontext_unique().context().await.unwrap(),
-                schema,
-            )
-            .await
-            .unwrap();
+            let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+                .await
+                .unwrap();
 
             let storage = table.store.allocate().await.unwrap();
             let workspace = storage.dir().clone();
@@ -444,7 +435,7 @@ async fn bulk_source_error_after_rows_requires_rollback() {
         )
         .unwrap();
 
-        let dir = txn.subcontext_unique().context().await.unwrap();
+        let dir = txn.create_dir().await.unwrap();
         let table = PersistentTable::<Txn>::try_new(dir.clone(), schema)
             .await
             .unwrap();
@@ -481,40 +472,23 @@ async fn bulk_source_error_after_rows_requires_rollback() {
         };
 
         assert!(primary.write().await.delete(&missing).await);
+        {
+            let batch = canonical
+                .read()
+                .await
+                .read_batch(Range::default(), &[], false, None)
+                .await
+                .unwrap();
+
+            assert!(batch.is_some());
+        }
+
         let mut values = tc_ir::Map::new();
         values.insert("value".parse().unwrap(), 9u64.into());
         assert!(table.update(&txn, Range::default(), values).await.is_err());
         assert!(
             !table.versions.has_pending_for_test(),
             "source failure must leave pending membership unchanged"
-        );
-
-        let root = dir.read().await.get_dir("versions").cloned().unwrap();
-        let workspaces: Vec<_> = root
-            .read()
-            .await
-            .iter()
-            .filter_map(|(_, entry)| entry.as_dir().cloned())
-            .collect();
-
-        let mut staged_rows = 0;
-        for workspace in workspaces {
-            let inserts = workspace.read().await.get_dir("inserts").cloned();
-            if let Some(inserts) = inserts {
-                let staged = TableFile::load(
-                    table.schema().clone(),
-                    tc_value::ValueCollator::default(),
-                    inserts,
-                )
-                .unwrap();
-
-                staged_rows += staged.read().await.count(Range::default()).await.unwrap();
-            }
-        }
-
-        assert!(
-            staged_rows > 0,
-            "earlier rows remain staged in delegated storage"
         );
 
         table.rollback(&txn.id()).await.unwrap();
@@ -543,10 +517,9 @@ async fn equal_norm_keys_preserve_identity_and_range_selection() {
     )
     .unwrap();
 
-    let table =
-        PersistentTable::<Txn>::try_new(txn.subcontext_unique().context().await.unwrap(), schema)
-            .await
-            .unwrap();
+    let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+        .await
+        .unwrap();
 
     let native = table.canonical.clone();
     {
@@ -713,12 +686,10 @@ async fn deep_visible_versions_use_normal_worker_stacks() {
                 )
                 .unwrap();
 
-                let collection = PersistentTable::<Txn>::try_new(
-                    txn.subcontext_unique().context().await.unwrap(),
-                    schema,
-                )
-                .await
-                .unwrap();
+                let collection =
+                    PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+                        .await
+                        .unwrap();
 
                 let delta = collection.pending_delta_for_txn(&txn).await.unwrap();
                 if occupied {
@@ -784,7 +755,7 @@ async fn point_lookup_skips_shadowed_corruption() {
         )
         .unwrap();
 
-        let dir = txn.subcontext_unique().context().await.unwrap();
+        let dir = txn.create_dir().await.unwrap();
         let table = PersistentTable::<Txn>::try_new(dir.clone(), schema)
             .await
             .unwrap();
@@ -922,12 +893,9 @@ async fn canonical_count_yields_cooperatively() {
         )
         .unwrap();
 
-        let table = PersistentTable::<Txn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema,
-        )
-        .await
-        .unwrap();
+        let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+            .await
+            .unwrap();
 
         let native = table.canonical.clone();
         {
@@ -995,8 +963,8 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
         };
 
         for reverse in [false, true] {
-            let left = make(txn.subcontext_unique().context().await.unwrap()).await;
-            let right = make(txn.subcontext_unique().context().await.unwrap()).await;
+            let left = make(txn.create_dir().await.unwrap()).await;
+            let right = make(txn.create_dir().await.unwrap()).await;
             seed(left.clone(), txn.clone(), 1).await;
             seed(right.clone(), txn.clone(), 2).await;
             let (target, source) = if reverse {
@@ -1074,9 +1042,9 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
             source.rollback(&txn.id()).await.unwrap();
         }
 
-        let dir = txn.subcontext_unique().context().await.unwrap();
+        let dir = txn.create_dir().await.unwrap();
         let target = make(dir.clone()).await;
-        let source = make(txn.subcontext_unique().context().await.unwrap()).await;
+        let source = make(txn.create_dir().await.unwrap()).await;
         seed(target.clone(), txn.at(9), 1).await;
         target.commit(txn.at(9).id()).await.unwrap();
         target.finalize(&txn.at(9).id()).await.unwrap();
@@ -1139,8 +1107,8 @@ async fn restoration_source_failure_preserves_pending_data() {
             .unwrap()
         };
 
-        let target = make(txn.subcontext_unique().context().await.unwrap()).await;
-        let source_dir = txn.subcontext_unique().context().await.unwrap();
+        let target = make(txn.create_dir().await.unwrap()).await;
+        let source_dir = txn.create_dir().await.unwrap();
         let source = make(source_dir.clone()).await;
         target
             .upsert_row(&txn, vec![3_u64.into()], vec!["original".into()])
@@ -1212,14 +1180,12 @@ async fn restoration_source_failure_preserves_pending_data() {
                 .requires_recovery()
         );
 
-        assert!(
-            selection
-                .rows(txn.id())
-                .await
-                .err()
-                .expect("corrupt source")
-                .requires_recovery()
-        );
+        let error = match selection.rows(txn.id()).await {
+            Ok(mut rows) => rows.try_next().await.unwrap_err().into(),
+            Err(error) => error,
+        };
+
+        assert!(error.requires_recovery());
 
         target.rollback(&txn.id()).await.unwrap();
     })
@@ -1252,12 +1218,10 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
         )
         .unwrap();
 
-        let source = PersistentTable::<Txn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema.clone(),
-        )
-        .await
-        .unwrap();
+        let source =
+            PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema.clone())
+                .await
+                .unwrap();
 
         let keys: Vec<_> = [[3., 4.], [4., 3.], [0., 5.], [-3., 4.], [-4., 3.]]
             .into_iter()
@@ -1281,7 +1245,7 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
             .unwrap();
 
         let view = Table::from(source.clone());
-        let out = txn.subcontext_unique().context().await.unwrap();
+        let out = txn.create_dir().await.unwrap();
         let copy = crate::table::PersistentTable::copy_from(&txn, out.clone(), &view)
             .await
             .unwrap();
@@ -1313,7 +1277,7 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
 
         let projected = crate::table::PersistentTable::copy_from(
             &txn,
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             &reordered,
         )
         .await
@@ -1329,11 +1293,11 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
             &[keys[0].clone(), (keys.len() as u64).into(), 0_u64.into()]
         );
 
-        let reversed = source.slice(Range::default(), &[], true);
+        let reversed = source.slice(Range::default(), &[], true).unwrap();
 
         let error = crate::table::PersistentTable::copy_from(
             &txn,
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             &reversed,
         )
         .await
@@ -1352,7 +1316,7 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
         let delta = source.versions.pending_for_test(txn.id());
 
         let held = delta.inserts.write().await;
-        let cancelled = txn.subcontext_unique().context().await.unwrap();
+        let cancelled = txn.create_dir().await.unwrap();
         let mut copying = Box::pin(crate::table::PersistentTable::copy_from(
             &txn, cancelled, &view,
         ));
@@ -1411,7 +1375,7 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
         );
 
         for duplicate in [true, false] {
-            let dir = txn.subcontext_unique().context().await.unwrap();
+            let dir = txn.create_dir().await.unwrap();
             let schema = TableSchema::new(
                 vec![column("id")],
                 vec![column("value")],
@@ -1455,7 +1419,7 @@ async fn copying_preserves_equal_norm_keys_and_rejects_ambiguity() {
             *root.write::<b_table::Node<Value>>().await.unwrap() = b_tree::Node::Leaf(rows.clone());
             let error = crate::table::PersistentTable::copy_from(
                 &txn,
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 &Table::from(source.clone()),
             )
             .await

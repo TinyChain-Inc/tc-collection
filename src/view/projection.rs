@@ -4,8 +4,8 @@ use futures::stream::BoxStream;
 use tc_error::{TCError, TCResult};
 use tc_value::Value;
 
-use crate::{TensorItem, TensorItems};
 use super::CollectionView;
+use crate::{TensorItem, TensorItems};
 
 /// A pull-driven stream of logical collection items.
 pub type CollectionStream<T> = BoxStream<'static, TCResult<T>>;
@@ -95,7 +95,9 @@ impl CollectionProjection for Items {
         view: CollectionView,
         check: impl Fn() -> TCResult<()> + Send + 'static,
     ) -> TCResult<(Self::Metadata, CollectionStream<Self::Item>)> {
-        let items = tensor_items(view, check)?.into_items(self.keys_only, self.limit)?;
+        let items = tensor_items(view, check)?
+            .into_items(self.keys_only, self.limit)
+            .map_err(|failure| failure.0)?;
         Ok(((), items))
     }
 }

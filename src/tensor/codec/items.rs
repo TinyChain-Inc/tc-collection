@@ -6,13 +6,13 @@ use tc_error::{Pressure, PressureReason, TCError, TCResult};
 use tc_value::NumberType;
 
 use super::super::SparseElements;
-use super::{TensorLiteral, literal::metadata_bytes, tensor_size};
+use super::{DenseBlock, dense::metadata_bytes, tensor_size};
 
 pub enum TensorItem {
     Scalar(Number),
     Entry(Vec<u64>, Number),
-    Dense(TensorLiteral),
-    Sparse(Vec<u64>, Option<TensorLiteral>),
+    Dense(DenseBlock),
+    Sparse(Vec<u64>, Option<DenseBlock>),
 }
 
 /// A validated Tensor source that can stream elements or group them into items.
@@ -83,22 +83,26 @@ impl TensorItems {
     /// Stream dense slices, sparse keys, or sparse key–block pairs.
     ///
     /// The stream retains partial items across polls and releases its source on drop.
+    /// Invalid iteration requests return the source so it can be used again.
     pub fn into_items(
         self,
         keys_only: Option<bool>,
         limit: usize,
-    ) -> TCResult<BoxStream<'static, TCResult<TensorItem>>> {
+    ) -> Result<BoxStream<'static, TCResult<TensorItem>>, Box<(TCError, Self)>> {
+        let axis = match &self.source {
+            Source::Dense(_) => None,
+            Source::Sparse(axis, _) => Some(*axis),
+        };
+
+        if let Err(error) = Self::validate_iteration(&self.shape, axis, keys_only) {
+            return Err(Box::new((error, self)));
+        }
+
         let Self {
             dtype,
             mut shape,
             source,
         } = self;
-        let axis = match &source {
-            Source::Dense(_) => None,
-            Source::Sparse(axis, _) => Some(*axis),
-        };
-
-        Self::validate_iteration(&shape, axis, keys_only)?;
         Ok(match source {
             Source::Dense(values) if shape.len() == 1 => values.map_ok(TensorItem::Scalar).boxed(),
             Source::Dense(values) => dense_slices(values, shape.split_off(1), dtype, limit),
@@ -134,7 +138,7 @@ fn dense_slices(
             slice.push(value);
         }
 
-        let slice = TensorLiteral::from_dense_parts(dtype, shape.clone(), slice);
+        let slice = DenseBlock::new(dtype, shape.clone(), slice);
         Ok(Some((TensorItem::Dense(slice), (values, shape))))
     })
     .boxed()
@@ -192,7 +196,7 @@ fn sparse_blocks(
                 block[offset(suffix, &shape)?] = value;
             }
 
-            let block = TensorLiteral::from_dense_parts(dtype, shape.clone(), block);
+            let block = DenseBlock::new(dtype, shape.clone(), block);
             Ok(Some((
                 TensorItem::Sparse(key.to_vec(), Some(block)),
                 (entries, shape, lookahead),

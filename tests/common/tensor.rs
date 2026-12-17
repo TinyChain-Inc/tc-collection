@@ -34,7 +34,7 @@ pub async fn create(
     sparse: bool,
     capacity: usize,
 ) -> (Tensor<Txn>, DirLock<PersistentFile>) {
-    let dir = txn.subcontext_unique().context().await.unwrap();
+    let dir = txn.create_dir().await.unwrap();
     let axis = sparse.then(|| shape.len() - 1);
     let schema = TensorSchema::new(NumberType::Float(FloatType::F64), shape, axis).unwrap();
     (

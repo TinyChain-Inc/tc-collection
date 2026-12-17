@@ -24,18 +24,20 @@ use tc_ir::Transaction;
 pub use btree::BTreeColumnSchema;
 pub use class::{BTreeType, CollectionType, TableType, TensorType};
 pub use collection::Collection;
-pub use decode::{RowReader, decode_collection, encode_payload};
+pub(crate) use decode::encode_payload;
+pub use decode::{RowReader, decode_collection};
 pub use persistence::storage::CollectionMetadata;
 pub use persistent_file::{CollectionFile, CollectionNode, PersistentFile};
 pub use route::CollectionState;
 pub use table::Table;
-pub use tensor::{TensorHeader, TensorItem, TensorItems, TensorLiteral, TensorReader, TensorRowDecoder};
+pub use tensor::{
+    DenseBlock, TensorHeader, TensorItem, TensorItems, TensorReader, TensorRowDecoder,
+};
 pub use view::{CollectionView, projection};
 
 /// Host-local allocation for fresh literals and independent transaction-local values.
 ///
-/// The protocol identity is inherited unchanged by child contexts. Only the
-/// caller-provided implementation knows how to resolve the current directory.
+/// The host owns naming and cleanup. Semantic keys never determine storage paths.
 pub trait StorageContext: Transaction + Clone + Send + Sync + 'static {
     type File: CollectionFile;
 
@@ -45,11 +47,8 @@ pub trait StorageContext: Transaction + Clone + Send + Sync + 'static {
         error
     }
 
-    fn context(&self) -> impl std::future::Future<Output = TCResult<DirLock<Self::File>>> + Send;
-
-    fn subcontext(&self, name: impl Into<String>) -> Self;
-
-    fn subcontext_unique(&self) -> Self;
+    /// Allocate an empty directory exclusively for one value in this transaction.
+    fn create_dir(&self) -> impl Future<Output = TCResult<DirLock<Self::File>>> + Send;
 }
 
 /// Construct an independent transactional value from a transaction-visible source.
@@ -66,7 +65,7 @@ pub trait CopyFrom<Source>: Sized {
         txn: &Self::Txn,
         dir: DirLock<<Self::Txn as StorageContext>::File>,
         source: Source,
-    ) -> impl std::future::Future<Output = TCResult<Self>> + Send;
+    ) -> impl Future<Output = TCResult<Self>> + Send;
 }
 
 /// Stage a replacement in an existing mutable collection's transaction.
@@ -81,11 +80,7 @@ pub trait CopyFrom<Source>: Sized {
 pub trait Restore {
     type Txn: StorageContext;
 
-    fn restore(
-        &self,
-        txn: &Self::Txn,
-        source: &Self,
-    ) -> impl std::future::Future<Output = TCResult<()>> + Send;
+    fn restore(&self, txn: &Self::Txn, source: &Self) -> impl Future<Output = TCResult<()>> + Send;
 }
 
 /// Native BTree access for file delegation. Persist nodes through `fensor::SparseNode`.

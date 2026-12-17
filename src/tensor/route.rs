@@ -195,16 +195,22 @@ fn shape<S: CollectionState>(state: S) -> TCResult<TensorShape> {
         .collect()
 }
 
-fn axes<S: CollectionState>(state: S) -> TCResult<Vec<usize>> {
+fn axes<S: CollectionState>(
+    state: S,
+    parse: impl Fn(Number) -> TCResult<u64>,
+) -> TCResult<Vec<usize>> {
+    let axis = |number| usize::try_from(parse(number)?).map_err(TCError::bad_request);
     if let Some(number) = state.as_number() {
-        return Ok(vec![
-            usize::try_from(schema::dimension(number)?).map_err(TCError::bad_request)?,
-        ]);
+        return Ok(vec![axis(number)?]);
     }
 
-    shape(state)?
+    state
+        .into_tuple()?
         .into_iter()
-        .map(|axis| usize::try_from(axis).map_err(TCError::bad_request))
+        .map(|value| match value.into_value()? {
+            Value::Number(number) => axis(number),
+            _ => Err(TCError::bad_request("expected a Tensor axis")),
+        })
         .collect()
 }
 
@@ -412,83 +418,43 @@ metadata_handler!(Shape, |tensor| Scalar::Tuple(
 metadata_handler!(Size, |tensor| Value::from(tensor.size()?));
 metadata_handler!(Ndim, |tensor| Value::from(tensor.shape().len() as u64));
 
-impl<Txn: StorageContext> Tensor<Txn> {
-    /// Construct a fresh Tensor from its native literal arguments.
-    pub async fn from_literal<S: CollectionState<Txn = Txn>>(
-        txn: &Txn,
-        key: S,
-        values: S,
-    ) -> TCResult<Self> {
-        let fields = key.into_tuple()?;
-        if !(2..=3).contains(&fields.len()) {
-            return Err(TCError::bad_request(
-                "Tensor literal key requires dtype, shape, and optional sparse axis",
-            ));
-        }
-
-        let mut fields = fields.into_iter();
-        let dtype = schema::dtype(fields.next().expect("literal arity").into_value()?)?;
-        let dimensions = shape(fields.next().expect("literal arity"))?;
-        let axis = fields
-            .next()
-            .map(|axis| -> TCResult<_> {
-                let Value::Number(axis) = axis.into_value()? else {
-                    return Err(TCError::bad_request("expected a sparse axis"));
-                };
-
-                usize::try_from(schema::dimension(axis)?).map_err(TCError::bad_request)
-            })
-            .transpose()?;
-
-        let mut values = values.into_tuple()?.into_iter();
-        let count = values.len() as u64;
-        let first = values.next().map(S::into_value).transpose()?;
-        let sparse = axis.is_some()
-            || (!dimensions.is_empty() && first.as_ref().is_none_or(|value| {
-                matches!(value, Value::Tuple(pair) if matches!(pair.first(), Some(Value::Tuple(_))))
-            }));
-
-        let values = first.into_iter().map(S::from).chain(values);
-        if sparse {
-            let axis = schema::sparse_axis(&dimensions, axis)?;
-            let entries = futures::stream::iter(values.map(|value| {
-                let fields = value.into_tuple()?;
-                if fields.len() != 2 {
-                    return Err(TCError::bad_request("expected sparse [coordinate, value]"));
-                }
-
-                let mut fields = fields.into_iter();
-                let coord = shape(fields.next().expect("sparse entry arity"))?;
-                let value = fields.next().expect("sparse entry arity").into_value()?;
-                Ok((coord.into_vec(), literal_number(value)?))
-            }));
-
-            Self::from_sparse(txn, dtype, dimensions, axis, entries).await
-        } else {
-            if count != schema::tensor_size(&dimensions)? {
-                return Err(TCError::bad_request(
-                    "Tensor literal value count differs from shape",
-                ));
-            }
-
-            let values =
-                futures::stream::iter(values.map(|value| literal_number(value.into_value()?)));
-
-            Self::from_dense(txn, dtype, dimensions, values).await
-        }
+impl<S: CollectionState> tc_ir::Route<S> for crate::TensorType {
+    fn route<'a>(&'a self, path: &[PathSegment]) -> Option<Box<dyn tc_ir::Handler<'a, S> + 'a>> {
+        path.iter()
+            .map(PathSegment::as_str)
+            .eq(crate::class::TENSOR_PATH[1..].iter().copied())
+            .then(|| Box::new(Construct) as Box<dyn tc_ir::Handler<'a, S>>)
     }
 }
 
-fn literal_number(value: Value) -> TCResult<Number> {
-    match value {
-        Value::Number(number) => return Ok(number),
-        Value::Tuple(pair) => {
-            if let [Value::Number(re), Value::Number(im)] = pair.as_slice() {
-                return schema::complex_value(*re, *im);
-            }
-        }
-        _ => {}
-    }
+struct Construct;
 
-    Err(TCError::bad_request("expected numeric Tensor value"))
+impl<'a, S: CollectionState> tc_ir::Handler<'a, S> for Construct {
+    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
+    where
+        'txn: 'a,
+    {
+        use safecast::TryCastFrom;
+
+        Some(Box::new(|txn, key| {
+            Box::pin(async move {
+                let Some(Value::Tuple(args)) = Value::opt_cast_from(key) else {
+                    return Err(TCError::bad_request(
+                        "expected a Tensor schema and contents",
+                    ));
+                };
+
+                let [schema, Value::Tuple(rows)]: [Value; 2] = args
+                    .try_into()
+                    .map_err(|_| TCError::bad_request("expected a Tensor schema and contents"))?
+                else {
+                    return Err(TCError::bad_request("expected a sequence of Tensor rows"));
+                };
+
+                Tensor::from_rows(txn, schema, futures::stream::iter(rows.into_iter().map(Ok)))
+                    .await
+                    .map(state)
+            })
+        }))
+    }
 }

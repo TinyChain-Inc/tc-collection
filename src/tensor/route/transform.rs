@@ -1,10 +1,17 @@
 //! Transform Tensor terminal handlers.
 
-use tc_error::TCError;
+use tc_error::{TCError, TCResult};
 
-use super::super::{Tensor, schema::dtype};
-use super::{axes, no_parameters, optional, parameter, shape, state};
+use super::super::{
+    Tensor,
+    schema::{dimension, dtype},
+};
+use super::{no_parameters, optional, parameter, shape, state};
 use crate::{CollectionState, CopyFrom, StorageContext};
+
+fn axes<S: CollectionState>(state: S) -> TCResult<Vec<usize>> {
+    super::axes(state, dimension)
+}
 
 pub(super) struct Matmul<'a, Txn: StorageContext>(pub(super) &'a Tensor<Txn>);
 
@@ -138,6 +145,6 @@ get_handler!(AsDense, |S, tensor, txn, key| {
 
 get_handler!(Copy, |S, tensor, txn, _key| {
     Ok(state(
-        Tensor::copy_from(txn, txn.subcontext_unique().context().await?, tensor).await?,
+        Tensor::copy_from(txn, txn.create_dir().await?, tensor).await?,
     ))
 });

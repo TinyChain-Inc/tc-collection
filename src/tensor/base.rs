@@ -19,7 +19,7 @@ where
         schema: super::TensorSchema,
         values: impl futures::Stream<Item = TCResult<T>> + Send,
     ) -> TCResult<Self> {
-        let store = Store::create(txn.subcontext_unique().context().await?).await?;
+        let store = Store::create(txn.create_dir().await?).await?;
         let native = fensor::Tensor::from_values(
             store.base().clone(),
             schema.into_native(),
@@ -36,7 +36,7 @@ where
         schema: super::TensorSchema,
         entries: impl futures::Stream<Item = TCResult<(Vec<u64>, T)>> + Send,
     ) -> TCResult<Self> {
-        let store = Store::create(txn.subcontext_unique().context().await?).await?;
+        let store = Store::create(txn.create_dir().await?).await?;
         let layout = schema.layout();
         let entries = entries.map(|entry| {
             let (coord, value) = entry?;

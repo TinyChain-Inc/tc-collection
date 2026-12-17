@@ -107,6 +107,14 @@ impl TryFrom<Value> for TensorSchema {
     type Error = TCError;
 
     fn try_from(value: Value) -> TCResult<Self> {
+        let (dtype, shape, axis) = crate::TensorType.parse_schema(value)?;
+        Self::new(dtype, shape, axis)
+    }
+}
+
+impl crate::TensorType {
+    /// Parse the logical descriptor independently of the host's enabled storage dtypes.
+    pub fn parse_schema(self, value: Value) -> TCResult<(NumberType, Shape, Option<usize>)> {
         let Value::Tuple(fields) = value else {
             return Err(TCError::bad_request("expected Tensor schema fields"));
         };
@@ -135,11 +143,12 @@ impl TryFrom<Value> for TensorSchema {
         let sparse_axis = match fields.next() {
             None => None,
             Some(Value::String(tag)) if tag.as_str() == SPARSE_TAG => {
-                return Self::logical(dtype, shape, true);
+                Some(sparse_axis(&shape, None)?)
             }
-            Some(Value::Number(axis)) => {
-                Some(usize::try_from(dimension(axis)?).map_err(TCError::bad_request)?)
-            }
+            Some(Value::Number(axis)) => Some(sparse_axis(
+                &shape,
+                Some(usize::try_from(dimension(axis)?).map_err(TCError::bad_request)?),
+            )?),
             _ => {
                 return Err(TCError::bad_request(
                     "expected 'sparse' or a Tensor sparse axis",
@@ -147,7 +156,9 @@ impl TryFrom<Value> for TensorSchema {
             }
         };
 
-        Self::new(dtype, shape, sparse_axis)
+        validate_dtype(dtype)?;
+        tensor_size(&shape)?;
+        Ok((dtype, shape, sparse_axis))
     }
 }
 

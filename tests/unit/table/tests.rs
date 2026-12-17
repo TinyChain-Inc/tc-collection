@@ -1141,7 +1141,15 @@ async fn late_older_mutations_cannot_diverge_primary_and_secondary_reads() {
         );
         for (label, count) in [("original", 0), ("late", 0), ("latest", 1)] {
             let range = range_eq("label", label.into());
-            assert_eq!(table.count_in(tx(13), range).await.unwrap(), count);
+            assert_eq!(
+                table
+                    .slice(range, &[], false)
+                    .unwrap()
+                    .count(tx(13))
+                    .await
+                    .unwrap(),
+                count
+            );
         }
     })
     .await;
@@ -1200,11 +1208,13 @@ async fn slice_returns_in_range_rows_table() {
         table.commit(tx(10)).await.expect("commit");
         table.finalize(&tx(10)).await.expect("finalize");
 
-        let slice = table.slice(
-            range_in("id", Value::from(2_u64), Value::from(5_u64)),
-            &[],
-            false,
-        );
+        let slice = table
+            .slice(
+                range_in("id", Value::from(2_u64), Value::from(5_u64)),
+                &[],
+                false,
+            )
+            .unwrap();
 
         let rows = slice.rows(tx(11)).await.expect("slice rows");
         let collected = collect_rows(rows).await;
@@ -1225,44 +1235,19 @@ async fn slice_returns_in_range_rows_table() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn select_projects_columns_table() {
     Box::pin(async {
-        // Projection consumes owned fields; only repeated output columns need copies.
-        for names in [
-            vec!["label"],
-            vec!["label", "id", "label"],
-            vec![],
-            vec!["missing"],
-        ] {
-            let payload = String::from("owned projection payload");
-            let pointer = payload.as_ptr();
-            let row: b_table::Row<Value> = vec![Value::from(1_u64), Value::from(payload)].into();
-            let rows = test_rows(Box::pin(futures::stream::iter([Ok(row)])));
-            let columns: Vec<_> = names.iter().map(|name| id(name)).collect();
-            let mut rows = rows.select(&simple_schema(), &columns);
-            let projected = rows.try_next().await.unwrap().unwrap();
-            let expected: Vec<_> = names
-                .iter()
-                .filter_map(|name| match *name {
-                    "id" => Some(Value::from(1_u64)),
-                    "label" => Some(Value::from("owned projection payload")),
-                    _ => None,
-                })
-                .collect();
+        let payload = String::from("owned projection payload");
+        let pointer = payload.as_ptr();
+        let row: Row<Value> = vec![Value::from(1_u64), Value::from(payload)].into();
+        let rows = test_rows(Box::pin(futures::stream::iter([Ok(row)])));
+        let (_, indices) = simple_schema()
+            .project(vec![id("id"), id("label")])
+            .unwrap();
+        let projected = rows.project(indices).try_next().await.unwrap().unwrap();
+        let Value::String(value) = &projected[1] else {
+            panic!("expected payload")
+        };
 
-            assert_eq!(projected.as_slice(), expected.as_slice());
-            if let Some(last) = names.iter().rposition(|name| *name == "label") {
-                let Value::String(value) = &projected[last] else {
-                    panic!("expected payload")
-                };
-
-                assert_eq!(
-                    value.as_ptr(),
-                    pointer,
-                    "last use moves the original payload"
-                );
-            }
-
-            assert!(rows.try_next().await.unwrap().is_none());
-        }
+        assert_eq!(value.as_ptr(), pointer, "projection moves owned fields");
 
         let root = init_root("select-projects");
         let (persistent, txn) = load_roots(&root);
@@ -1475,7 +1460,7 @@ async fn reverse_flips_order_table() {
         table.commit(tx(10)).await.expect("commit");
         table.finalize(&tx(10)).await.expect("finalize");
 
-        let forward = table.slice(Range::default(), &[], false);
+        let forward = table.slice(Range::default(), &[], false).unwrap();
         let rows = forward.rows(tx(11)).await.expect("forward rows");
         let forward_ids: Vec<Value> = collect_rows(rows)
             .await
@@ -1494,7 +1479,7 @@ async fn reverse_flips_order_table() {
             ],
         );
 
-        let reverse = table.slice(Range::default(), &[], true);
+        let reverse = table.slice(Range::default(), &[], true).unwrap();
         let rows = reverse.rows(tx(11)).await.expect("reverse rows");
         let reverse_ids: Vec<Value> = collect_rows(rows)
             .await
@@ -1556,7 +1541,6 @@ async fn unsupported_range_fails_closed_table() {
         range.insert(id("label"), ColumnRange::Eq(Value::from("alpha")));
         let range = Range::from_iter(range);
         assert!(table.rows(tx(11), range.clone(), &[], false).await.is_err());
-
         assert!(table.truncate(&txn.with_id(tx(11)), range).await.is_err());
         table
             .rollback(&tx(11))
@@ -1708,11 +1692,13 @@ async fn view_composition_is_lazy_table() {
         table.finalize(&tx(10)).await.expect("finalize");
 
         // Compose: slice [3, 7) -> limit 2 -> select the key and label.
-        let slice = table.slice(
-            range_in("id", Value::from(3_u64), Value::from(7_u64)),
-            &[],
-            false,
-        );
+        let slice = table
+            .slice(
+                range_in("id", Value::from(3_u64), Value::from(7_u64)),
+                &[],
+                false,
+            )
+            .unwrap();
 
         let limited = slice.limit(2);
         let selection = limited
@@ -2972,7 +2958,7 @@ async fn materialization_delegates_view_representability_and_retains_independent
         let root = init_root("materialization");
         let (persistent, workspace) = load_roots(&root);
         let txn = workspace.with_id(tx(10));
-        let workspace = crate::StorageContext::context(&txn).await.unwrap();
+        let workspace = txn.workspace().await.unwrap();
         let table = PersistentTable::<TestTxn>::try_new(persistent, simple_schema())
             .await
             .unwrap();
@@ -3086,30 +3072,7 @@ async fn rows_release_sources_and_permits_at_termination() {
 
     use futures::{Stream, StreamExt};
 
-    // Projection preserves requested order and duplicates, skipping missing names.
-    let source = futures::stream::iter([Ok(b_table::Row::from_vec(vec![
-        Value::from(1_u64),
-        Value::from("one"),
-    ]))])
-    .boxed();
-
-    let mut selected = test_rows(source).select(
-        &simple_schema(),
-        &[
-            "label".parse().unwrap(),
-            "id".parse().unwrap(),
-            "label".parse().unwrap(),
-            "missing".parse().unwrap(),
-        ],
-    );
-
-    assert_eq!(
-        selected.try_next().await.unwrap().unwrap().as_ref(),
-        &[Value::from("one"), Value::from(1_u64), Value::from("one")]
-    );
-
-    assert!(selected.try_next().await.unwrap().is_none());
-
+    let (_, projection) = simple_schema().project(vec![id("id")]).unwrap();
     for case in ["eof", "error", "limit", "zero_limit", "unpolled", "pending"] {
         let semaphore = txn_lock::semaphore::Semaphore::new(b_tree::RangeCollator::new(
             tc_value::ValueCollator::default(),
@@ -3149,7 +3112,7 @@ async fn rows_release_sources_and_permits_at_termination() {
         .boxed();
 
         let mut rows = Rows::new(source, permit)
-            .select(&simple_schema(), &["label".parse().unwrap()])
+            .project(projection.clone())
             .limit(match case {
                 "limit" => 1,
                 "zero_limit" => 0,
@@ -3178,7 +3141,7 @@ async fn rows_release_sources_and_permits_at_termination() {
                 if case != "zero_limit" {
                     assert_eq!(
                         rows.try_next().await.unwrap().unwrap().as_slice(),
-                        &[Value::from("one")]
+                        &[Value::from(1_u64)]
                     );
                 }
 
@@ -3306,8 +3269,25 @@ async fn indexed_queries_resolve_primary_identity_before_predicates() {
         );
 
         assert_eq!(table.count(tx(11)).await.unwrap(), 3);
-        assert_eq!(table.count_in(tx(11), matching.clone()).await.unwrap(), 2);
-        assert!(table.is_empty_in(tx(11), obsolete.clone()).await.unwrap());
+        assert_eq!(
+            table
+                .slice(matching.clone(), &[], false)
+                .unwrap()
+                .count(tx(11))
+                .await
+                .unwrap(),
+            2
+        );
+
+        assert!(
+            table
+                .slice(obsolete.clone(), &[], false)
+                .unwrap()
+                .is_empty(tx(11))
+                .await
+                .unwrap()
+        );
+
         timeout(Duration::from_secs(2), table.truncate(&current, obsolete))
             .await
             .expect("obsolete predicate must not remove the replacement")
@@ -3507,20 +3487,18 @@ async fn layered_queries_follow_the_complete_supporting_index_order() {
         }
 
         let mut first = table
-            .rows(
-                tx(13),
-                range_eq("ref_id", 10_u64.into()),
-                &[id("ref_id")],
-                false,
-            )
-            .await
+            .slice(range_eq("ref_id", 10_u64.into()), &[id("ref_id")], false)
             .unwrap()
-            .select(&schema, &[id("label"), id("id"), id("label")])
-            .limit(1);
+            .select(&[id("id"), id("label")])
+            .unwrap()
+            .limit(1)
+            .rows(tx(13))
+            .await
+            .unwrap();
 
         assert_eq!(
             first.try_next().await.unwrap().unwrap().as_slice(),
-            &["a".into(), 3_u64.into(), "a".into()]
+            &[3_u64.into(), "a".into()]
         );
 
         assert!(first.try_next().await.unwrap().is_none());
@@ -3548,7 +3526,9 @@ async fn nested_slices_intersect_and_reject_disjoint_constraints() {
                 .unwrap();
         }
 
-        let first = table.slice(range_in("id", 1_u64.into(), 4_u64.into()), &[], true);
+        let first = table
+            .slice(range_in("id", 1_u64.into(), 4_u64.into()), &[], true)
+            .unwrap();
         let wider = first
             .slice(range_in("id", 0_u64.into(), 6_u64.into()), &[], false)
             .unwrap();
@@ -3628,7 +3608,7 @@ async fn selection_metadata_matches_requested_value_order() {
 
         let columns = vec![id("id"), id("label"), id("ref_id")];
         for (reverse, limit) in [(false, None), (true, Some(1)), (false, Some(0))] {
-            let source = table.slice(Range::default(), &[], reverse);
+            let source = table.slice(Range::default(), &[], reverse).unwrap();
             let selection = match limit {
                 Some(limit) => source.limit(limit).select(&columns),
                 None => source.select(&columns),
@@ -3738,7 +3718,7 @@ async fn selection_metadata_matches_requested_value_order() {
 
         assert_eq!(table.count(tx(10)).await.unwrap(), 2);
         let composite = PersistentTable::<TestTxn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             composite_schema(),
         )
         .await

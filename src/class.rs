@@ -1,9 +1,9 @@
 use pathlink::{Label, PathBuf, PathSegment, label, path_label};
 use tc_value::class::{Class, NativeClass};
 
-const BTREE_PATH: pathlink::PathLabel = path_label(&["state", "collection", "btree"]);
-const TABLE_PATH: pathlink::PathLabel = path_label(&["state", "collection", "table"]);
-const TENSOR_PATH: pathlink::PathLabel = path_label(&["state", "collection", "tensor"]);
+pub(crate) const BTREE_PATH: pathlink::PathLabel = path_label(&["state", "collection", "btree"]);
+pub(crate) const TABLE_PATH: pathlink::PathLabel = path_label(&["state", "collection", "table"]);
+pub(crate) const TENSOR_PATH: pathlink::PathLabel = path_label(&["state", "collection", "tensor"]);
 
 const STATE: Label = label("state");
 const COLLECTION: Label = label("collection");
