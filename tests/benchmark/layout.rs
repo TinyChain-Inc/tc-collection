@@ -57,7 +57,7 @@ pub(super) async fn run() {
                 )
                 .unwrap();
 
-                let dir = txn.subcontext_unique().context().await.unwrap();
+                let dir = txn.create_dir().await.unwrap();
                 let store = crate::persistence::storage::Store::create(dir.clone())
                     .await
                     .unwrap();

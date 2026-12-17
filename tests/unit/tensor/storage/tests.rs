@@ -244,7 +244,7 @@ async fn batched_reads_select_sources_and_preserve_errors() {
                 )
                 .unwrap();
 
-                let directory = txn.subcontext_unique().context().await.unwrap();
+                let directory = txn.create_dir().await.unwrap();
                 let canonical =
                     fensor::Tensor::create_with_geometry(directory.clone(), geometry.clone())
                         .await
@@ -299,7 +299,7 @@ async fn batched_reads_select_sources_and_preserve_errors() {
                     }
                 }
 
-                let first = super::Delta::create(allocation(txn.subcontext_unique().context().await.unwrap()),
+                let first = super::Delta::create(allocation(txn.create_dir().await.unwrap()),
                     geometry.clone(), false,
                     )
                 .await
@@ -312,7 +312,7 @@ async fn batched_reads_select_sources_and_preserve_errors() {
                     first.write(id, Some(block)).await.unwrap();
                 }
 
-                let second = super::Delta::create(allocation(txn.subcontext_unique().context().await.unwrap()),
+                let second = super::Delta::create(allocation(txn.create_dir().await.unwrap()),
                     geometry.clone(), false,
                     )
                 .await
@@ -376,7 +376,7 @@ async fn batched_reads_select_sources_and_preserve_errors() {
                 }
 
                 // The zero index is scanned before the payload tree in a run.
-                let bad = super::Delta::create(allocation(txn.subcontext_unique().context().await.unwrap()),
+                let bad = super::Delta::create(allocation(txn.create_dir().await.unwrap()),
                     geometry.clone(), false,
                     )
                 .await
@@ -588,7 +588,7 @@ async fn overlay_suppresses_zero_replacements_without_membership_reprobes() {
             b_tree::Node::Leaf(vec![vec![1, 2]]);
 
         let empty_base = fensor::Tensor::<_, f64>::create_with_geometry(
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             second.payload.geometry().clone(),
         )
         .await
@@ -630,7 +630,7 @@ async fn later_snapshots_survive_finalized_workspace_cleanup() {
                 .unwrap();
             }
 
-            let writes = txn.subcontext_unique();
+            let writes = crate::test::TestTxn::new(txn.id(), txn.create_dir().await.unwrap());
             tensor.write_value(&writes, &[0], 2.0.into()).await.unwrap();
             tensor.write_value(&writes, &[1], 0.0.into()).await.unwrap();
             tensor.write_value(&writes, &[3], 4.0.into()).await.unwrap();
@@ -657,7 +657,7 @@ async fn later_snapshots_survive_finalized_workspace_cleanup() {
             // finalization even though a later expression is still live.
             tokio::time::timeout(std::time::Duration::from_secs(2), async {
                 writes
-                    .context()
+                    .workspace()
                     .await
                     .unwrap()
                     .write()
@@ -754,7 +754,7 @@ async fn replacement_batches_reuse_keys_and_validate_entries() {
             .unwrap();
 
             let patch = Delta::<_, f64>::create(
-                allocation(txn.subcontext_unique().context().await.unwrap()),
+                allocation(txn.create_dir().await.unwrap()),
                 geometry.clone(),
                 false,
             )
@@ -1033,7 +1033,7 @@ async fn zero_batches_are_bounded_and_reload_single_column_nodes() {
             .unwrap();
 
             let mut patch = Delta::<_, f64>::create(
-                allocation(txn.subcontext_unique().context().await.unwrap()),
+                allocation(txn.create_dir().await.unwrap()),
                 geometry,
                 false,
             )
@@ -1523,14 +1523,14 @@ async fn batched_payload_errors_preserve_provenance_and_release_guards() {
                 .unwrap();
 
                 let canonical = fensor::Tensor::create_with_geometry(
-                    txn.subcontext_unique().context().await.unwrap(),
+                    txn.create_dir().await.unwrap(),
                     geometry.clone(),
                 )
                 .await
                 .unwrap();
 
                 let delta = super::Delta::create(
-                    allocation(txn.subcontext_unique().context().await.unwrap()),
+                    allocation(txn.create_dir().await.unwrap()),
                     geometry.clone(),
                     false,
                 )
@@ -1604,14 +1604,14 @@ async fn batched_membership_groups_unresolved_runs_and_cancels_cleanly() {
             .unwrap();
 
             let canonical = fensor::Tensor::<_, f64>::create_with_geometry(
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 geometry.clone(),
             )
             .await
             .unwrap();
 
             let older = super::Delta::create(
-                allocation(txn.subcontext_unique().context().await.unwrap()),
+                allocation(txn.create_dir().await.unwrap()),
                 geometry.clone(),
                 false,
             )
@@ -1626,13 +1626,10 @@ async fn batched_membership_groups_unresolved_runs_and_cancels_cleanly() {
                 .await
                 .unwrap();
 
-            let newer = super::Delta::create(
-                allocation(txn.subcontext_unique().context().await.unwrap()),
-                geometry,
-                false,
-            )
-            .await
-            .unwrap();
+            let newer =
+                super::Delta::create(allocation(txn.create_dir().await.unwrap()), geometry, false)
+                    .await
+                    .unwrap();
 
             newer
                 .zeros()
@@ -1777,7 +1774,7 @@ async fn batched_membership_reports_newest_errors_and_releases_sources() {
         .unwrap();
 
         let canonical = fensor::Tensor::<_, f64>::create_with_geometry(
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             geometry.clone(),
         )
         .await
@@ -1786,7 +1783,7 @@ async fn batched_membership_reports_newest_errors_and_releases_sources() {
         let mut deltas = Vec::new();
         let mut roots = Vec::new();
         for keys in [vec![vec![0, 0]], vec![vec![3], vec![3]]] {
-            let delta = super::Delta::create(allocation(txn.subcontext_unique().context().await.unwrap()),
+            let delta = super::Delta::create(allocation(txn.create_dir().await.unwrap()),
                 geometry.clone(), false,
                 )
             .await
@@ -2202,7 +2199,7 @@ async fn full_fills_replace_compact_blocks_without_reading_old_payloads() {
             .unwrap();
 
             let tensor = crate::tensor::fixture::create::<crate::test::tensor::Txn>(
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 schema,
                 2,
             )

@@ -266,7 +266,7 @@ of that support code.
 Ordinary collection tests share one concrete transaction fixture in
 `tests/common/storage.rs`, with explicit cache and materialization budgets.
 Create one fixture per workspace and use `with_id` or `at` to share its
-subcontext counter across transaction versions. Retain temporary-root owners
+root across transaction versions. Retain temporary-root owners
 until their storage handles and streams are dropped. BTree and Table unit tests
 share synchronous root creation and fresh-cache reopening helpers in the existing
 unit-test support module; reopening never reuses the previous cache.

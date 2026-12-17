@@ -1,7 +1,12 @@
+use std::future::Future;
+use std::io;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use futures::stream::BoxStream;
+use futures::{
+    StreamExt, TryStreamExt,
+    stream::{self, BoxStream},
+};
 use tc_value::Value;
 
 mod overlay;
@@ -9,6 +14,31 @@ mod overlay;
 pub(crate) use overlay::Overlay;
 
 pub(crate) type ReadPermit = txn_lock::semaphore::PermitRead<txn_lock::set::Range<Vec<Value>>>;
+
+/// Flatten owned batches after the native read has released its guards.
+pub(crate) fn batches<T, K, F>(
+    mut read: impl FnMut(Option<K>) -> F + Send + 'static,
+) -> BoxStream<'static, io::Result<T>>
+where
+    F: Future<Output = io::Result<Option<(Vec<T>, K)>>> + Send + 'static,
+    T: Send + 'static,
+    K: Send + 'static,
+{
+    stream::try_unfold(None, move |after| {
+        let batch = read(after);
+        // The native read future contains inline keys and can be large.
+        // Keep it out of the polling frame of the merged collection stream.
+        Box::pin(async move {
+            Ok::<_, io::Error>(
+                batch
+                    .await?
+                    .map(|(items, next)| (stream::iter(items.into_iter().map(Ok)), Some(next))),
+            )
+        })
+    })
+    .try_flatten()
+    .boxed()
+}
 
 /// A pull-driven stream which owns the guard that makes its items valid.
 ///

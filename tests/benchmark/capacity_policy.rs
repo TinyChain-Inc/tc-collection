@@ -58,7 +58,7 @@ where
                 let schema =
                     TensorSchema::new(T::dtype(), shape.as_slice().into(), Some(axis)).unwrap();
 
-                let dir = txn.subcontext_unique().context().await.unwrap();
+                let dir = txn.create_dir().await.unwrap();
                 let entries = stream::iter(
                     expected
                         .iter()

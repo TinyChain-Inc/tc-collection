@@ -268,7 +268,7 @@ async fn restoration() {
             )
             .unwrap();
             let source = crate::tensor::fixture::create(
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 schema.clone(),
                 SOURCE_CAPACITY,
             )
@@ -276,7 +276,7 @@ async fn restoration() {
             .await
             .unwrap();
             let target = crate::tensor::fixture::create(
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 schema,
                 target_capacity,
             )
@@ -424,7 +424,7 @@ async fn integrity() {
     for depth in [1, 16] {
         let (_root, txn) = setup().await;
         let tree = BTree::<Txn>::create(
-            txn.subcontext_unique().context().await.unwrap(),
+            txn.create_dir().await.unwrap(),
             crate::btree::BTreeSchema::try_from(vec![crate::btree::BTreeColumnSchema {
                 name: "key".into(),
                 dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
@@ -445,12 +445,9 @@ async fn integrity() {
         )
         .unwrap();
 
-        let table = PersistentTable::<Txn>::try_new(
-            txn.subcontext_unique().context().await.unwrap(),
-            schema,
-        )
-        .await
-        .unwrap();
+        let table = PersistentTable::<Txn>::try_new(txn.create_dir().await.unwrap(), schema)
+            .await
+            .unwrap();
 
         let (tensor, _) = create(&txn, vec![1024].into(), false, 64).await;
         for version in 0..depth {

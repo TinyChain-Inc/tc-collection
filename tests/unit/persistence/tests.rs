@@ -74,27 +74,24 @@ async fn publication_metadata_preserves_identity_and_rejects_ambiguous_roots() {
     let id = tx(10);
     let earlier = tx(9);
     for (input, valid) in [
-        ("[1,0,null,[]]".to_string(), true),
-        (format!(r#"[1,1,"{id}","version",0]"#), true),
-        (format!(r#"[1,0,"{id}",[["{earlier}","version",8]]]"#), true),
-        ("[2,0,null,[]]".to_string(), false),
-        ("[1,0,null]".to_string(), false),
-        ("[1,0,null,[],0]".to_string(), false),
-        (format!(r#"[1,0,null,[["{id}","version",1]]]"#), false),
+        ("[0,null,[]]".to_string(), true),
+        (format!(r#"[1,"{id}","version",0]"#), true),
+        (format!(r#"[0,"{id}",[["{earlier}","version",8]]]"#), true),
+        ("[2,null,[]]".to_string(), false),
+        ("[0,null]".to_string(), false),
+        ("[0,null,[],0]".to_string(), false),
+        (format!(r#"[0,null,[["{id}","version",1]]]"#), false),
+        (format!(r#"[0,"{earlier}",[["{id}","version",1]]]"#), false),
         (
-            format!(r#"[1,0,"{earlier}",[["{id}","version",1]]]"#),
+            format!(r#"[0,"{id}",[["{earlier}","left",1],["{id}","right",1]]]"#),
             false,
         ),
         (
-            format!(r#"[1,0,"{id}",[["{earlier}","left",1],["{id}","right",1]]]"#),
+            format!(r#"[0,"{id}",[["{id}","left",8],["{earlier}","right",1]]]"#),
             false,
         ),
-        (
-            format!(r#"[1,0,"{id}",[["{id}","left",8],["{earlier}","right",1]]]"#),
-            false,
-        ),
-        (format!(r#"[1,0,"{id}",[["{id}","version",0]]]"#), false),
-        (format!(r#"[1,1,"{id}","version",1,0]"#), false),
+        (format!(r#"[0,"{id}",[["{id}","version",0]]]"#), false),
+        (format!(r#"[1,"{id}","version",1,0]"#), false),
     ] {
         let result = destream_json::try_decode::<_, _, crate::CollectionMetadata>(
             (),

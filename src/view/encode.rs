@@ -6,7 +6,8 @@ use crate::{BTreeType, TableType, TensorType};
 
 impl<'en, S: en::IntoStream<'en> + 'en> en::IntoStream<'en> for RowView<S> {
     fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
-        crate::encode_payload(self.schema, self.rows, encoder)
+        let (schema, rows) = self.into_parts();
+        crate::encode_payload(schema, rows, encoder)
     }
 }
 

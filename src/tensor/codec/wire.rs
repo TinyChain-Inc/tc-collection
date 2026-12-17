@@ -9,17 +9,17 @@ use tc_error::{TCError, TCResult};
 use tc_value::NumberType;
 
 use super::super::elements_from_blocks;
-use super::{Schema, TensorLiteral};
+use super::Schema;
 
-type Blocks<T> = BoxStream<'static, TCResult<Vec<T>>>;
+type Blocks<'a, T> = BoxStream<'a, TCResult<Vec<T>>>;
 type Entry = (Vec<u64>, Number);
 
-pub(super) enum Contents<S> {
-    Dense(DenseBlocks),
+pub(super) enum Contents<'a, S> {
+    Dense(DenseBlocks<'a>),
     Sparse(S),
 }
 
-impl<'en, S> en::IntoStream<'en> for Contents<S>
+impl<'en, S> en::IntoStream<'en> for Contents<'en, S>
 where
     S: Stream<Item = TCResult<Entry>> + Send + 'en,
 {
@@ -54,18 +54,27 @@ impl<'en> en::IntoStream<'en> for Schema {
 
 macro_rules! dense_blocks {
     ($($variant:ident: $ty:ty, $dtype:pat, $cast:expr, $encode:ident $(=> $pair:expr)?;)*) => {
-        pub(super) enum DenseBlocks {
-            $($variant(Blocks<$ty>),)*
+        pub(super) enum DenseBlocks<'a> {
+            $($variant(Blocks<'a, $ty>),)*
         }
 
-        impl DenseBlocks {
-            pub(super) fn literal(tensor: TensorLiteral) -> TCResult<Self> {
-                match tensor.dtype() {
-                    $($dtype => Ok(Self::$variant(literal_blocks(tensor, $cast))),)*
+        impl<'a> DenseBlocks<'a> {
+            pub(super) fn from_values(
+                dtype: NumberType,
+                values: impl Stream<Item = TCResult<Number>> + Send + 'a,
+            ) -> TCResult<Self> {
+                match dtype {
+                    $($dtype => Ok(Self::$variant(
+                        values.map_ok($cast).try_ready_chunks(1024)
+                            .map_err(|error| error.1)
+                            .boxed(),
+                    )),)*
                     _ => Err(TCError::bad_request("unsupported dense Tensor dtype")),
                 }
             }
+        }
 
+        impl DenseBlocks<'static> {
             pub(super) fn into_elements(self) -> BoxStream<'static, TCResult<Number>> {
                 match self {
                     $(Self::$variant(blocks) => elements_from_blocks(blocks),)*
@@ -73,7 +82,7 @@ macro_rules! dense_blocks {
             }
         }
 
-        impl<'en> en::IntoStream<'en> for DenseBlocks {
+        impl<'en> en::IntoStream<'en> for DenseBlocks<'en> {
             fn into_stream<E: en::Encoder<'en>>(self, encoder: E) -> Result<E::Ok, E::Error> {
                 match self {
                     $(Self::$variant(blocks) => {
@@ -86,8 +95,8 @@ macro_rules! dense_blocks {
         }
 
         $(
-            impl From<Blocks<$ty>> for DenseBlocks {
-                fn from(blocks: Blocks<$ty>) -> Self {
+            impl<'a> From<Blocks<'a, $ty>> for DenseBlocks<'a> {
+                fn from(blocks: Blocks<'a, $ty>) -> Self {
                     Self::$variant(blocks)
                 }
             }
@@ -126,21 +135,6 @@ fn complex64(value: Number) -> Complex64 {
     };
 
     value
-}
-
-fn literal_blocks<T: Send + 'static>(
-    tensor: TensorLiteral,
-    cast: impl Fn(Number) -> T + Send + 'static,
-) -> Blocks<T> {
-    const BLOCK_LEN: usize = 1024;
-    stream::iter((0..tensor.len()).step_by(BLOCK_LEN))
-        .map(move |start| {
-            let end = start.saturating_add(BLOCK_LEN).min(tensor.len());
-            Ok((start..end)
-                .map(|i| cast(tensor.row(i).expect("validated dense Tensor index").1))
-                .collect())
-        })
-        .boxed()
 }
 
 struct SparseEntry(Entry);

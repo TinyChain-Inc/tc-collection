@@ -15,7 +15,9 @@ routing, durable ordered history, replay, canonical-state selection,
 reconciliation, and resynchronization.
 
 Literal and operation-local collections are scoped to their enclosing
-transaction workspace. They do not create an independent resource identity or
+transaction workspace. Each call to `StorageContext::create_dir` delegates an empty,
+exclusive directory. The caller owns naming and cleanup. These collections
+do not create an independent resource identity or
 transaction coordinator. Standalone named collection hosting is outside this
 crate's supported API.
 
@@ -31,6 +33,21 @@ Collection GET/POST results which alias an existing owner are read-only, includi
 full-range and identity views. Further transforms never restore mutation or
 lifecycle authority. Selection writes target the original owner with explicit
 bounds, so Chain observes the same PUT/DELETE that it records and replays.
+Table GET, PUT, and DELETE accept a nonempty primary-key tuple for a single
+row or a nonempty map of column bounds for a selection. Null selects the
+whole table. PUT with a primary key upserts the row. PUT with a selection
+and a map of updates changes the selected columns. An unkeyed PUT of a
+`(key, values)` pair of tuples inserts one row and rejects a duplicate key
+under the same write reservation. DELETE removes the selected rows.
+Applications targeting one row must require a tuple before passing a
+dynamically resolved key to this handler. Empty tuples and maps are invalid
+selectors.
+
+BTree slices use keyed GET with optional `start`, `end`, and Boolean
+`reverse` fields. Narrowing a slice preserves its order unless reversed again.
+The owning schema validates equality predicates and range endpoints before
+selection or mutation. BTree bounds address its first column.
+
 Fresh request-local collections and explicit independent copies remain writable.
 No unsupported read layout triggers an automatic whole-collection copy.
 
@@ -40,8 +57,10 @@ Incremental codecs retain bounded field decoding and delegate semantic validatio
 to the same schema constructors.
 
 Native BTree construction requires an explicit schema. Each column contains its
-name and dtype. Delete a row with `DELETE` on the BTree itself, using the row
-as the key.
+name and dtype. Insert a row with an unkeyed PUT on the BTree itself.
+DELETE and membership use the row as the key. A single column accepts its
+iterated value directly. A tuple-valued column treats the tuple as one
+value. Compound rows require a tuple of the declared width.
 
 Value-backed schemas represent dtype references as canonical hostless Links.
 Their conversion delegates to `tc-value`'s type-reference conversion; collection
@@ -82,9 +101,8 @@ counts and emptiness, including lifecycle validation for a zero limit.
 Table selections retain the original key columns first, in their original order,
 then emit unique value columns in caller order. Duplicate columns, missing keys,
 and layouts incompatible with this schema reject before traversal. A prepared
-projection supplies both output metadata and field positions. Raw `Rows::select`
-retains its general ordered, repeated-column behavior. Terminal operations consume
-the composed row stream.
+projection supplies both output metadata and unique field positions so the
+stream can move each selected field directly into its output row.
 
 Table view counts and emptiness consume the same guarded row stream as iteration,
 including order support checks for empty and zero-limit views. Predicates consume
@@ -104,10 +122,16 @@ Public row limits accept finite, nonnegative integral values from integer and fl
 which fit `u64`, including zero. Other values reject before storage access instead
 of being truncated or wrapped.
 
-Table copying rejects duplicate semantic primary-key identities and preserves
-complete canonical row order. Construction retains at most the previous owned row
-and the next row, then moves completed rows into native storage. Numeric identity
-is preserved across equal mixed representations without collecting a keyset.
+An ordinary POST to the BTree or Table class path copies a native BTree or Table
+owner or view into a new collection. The body provides `schema` and `source`.
+Source columns map by position, and the destination schema determines key
+identity and iteration order. A duplicate destination key rejects the copy.
+Rows stream into unpublished native storage and the source remains unchanged.
+
+Internal Table copies into caller-delegated storage require complete canonical row
+order. The order check compares adjacent rows, retaining only the previous and
+next rows beyond the native cursor buffers. A repeated primary key in a native
+source indicates storage corruption.
 
 Replacements delegate to native upsert rather than
 deleting an existing insert row before validation and replacement.
@@ -203,9 +227,10 @@ These are production validity checks, with no additional retained frontier or
 semaphore history.
 
 Native BTree and Table root GET handlers return a native view for a null key.
-`IntoView` acquires a transaction-consistent view. `CollectionProjection` consumes
-that view to stream typed logical items, while `IntoStream` encodes it. Both
-paths retain the native read guards until consumption or drop. BTree delegates
+`IntoView` acquires a transaction-consistent view. Native readers consume
+`RowView` or `TensorView` for logical rows and elements. `IntoStream` encodes
+those same views. Both paths retain the transaction read permit and visible
+versions until completion, failure, or drop. BTree delegates
 non-null slice arguments to its existing native slice behavior; no host-specific
 snapshot endpoint is required. Native creation and strict loading both delegate
 through `CollectionSchema` to the concrete owner. Creation awaits native cache
@@ -262,10 +287,19 @@ immutable metadata but does not inspect mutable version counts or frontiers.
   work.
 - Successful commit and rollback release their transaction's reservations,
   including duplicate decisions. Failed decisions preserve them.
-- Streams retain their read guards and capacity permits until EOF, the first
-  error, or drop. Lazy limits and projections use the same cleanup owner, which
+- Streams retain transaction read permits and capacity permits until EOF, the
+  first error, or drop. Lazy limits and projections use the same cleanup owner, which
   drops the source before its permits. Waiting remains cancellable and bounded
   by the request deadline.
+
+BTree and Table iteration yields owned items in view order. A BTree yields its
+single value or a tuple of columns. A Table yields its primary key as a tuple,
+including for a single-column key. Each native batch reads at most one leaf's
+results under a read guard and resumes from the last complete index key.
+Directory and node guards are released before yielding. The
+transaction read permit protects the whole source across application callbacks.
+A callback may read the source or write another collection. A conflicting
+write through any alias of the source fails immediately.
 
 Native BTree row and Tensor payload callbacks borrow decoded storage synchronously.
 Native Table queries retain owned row streams; sparse Tensor storage uses BTree
@@ -313,11 +347,11 @@ named version directories beneath this delegated owner. Commit synchronizes that
 directory before publishing a receipt keyed by the unchanged protocol TxnId.
 Physical version names have no transaction-ordering meaning.
 
-Loading strictly validates the descriptor, required native structures and indexes,
-referenced version identities, and their recorded sizes. It reconstructs the
-finalized frontier and committed visibility directly. Only after successful
-validation may it reclaim unreachable versions and obsolete receipts. Old layouts
-are rejected; recreate development data instead of migrating it.
+Publication metadata identifies a root descriptor or a commit receipt by record
+kind. Loading strictly validates the descriptor, required native structures and
+indexes, referenced version identities, and their recorded sizes. It reconstructs
+the finalized frontier and committed visibility directly. Only after successful
+validation may it reclaim unreachable versions and obsolete receipts.
 
 Finalization keeps chronological compacted runs with strictly decreasing size
 classes, measured by native delta entries or covered Tensor blocks. Adjacent
@@ -455,8 +489,7 @@ later.
 
 Native trees mutate individual blocks while constructing an unpublished delta.
 Collection publishes that native delta immutably rather than changing a reachable
-tree in place. Native copying and loading retain corruption checks. Development fixtures from earlier
-layouts must be recreated; no migration reader or fallback is provided.
+tree in place. Native copying and loading retain corruption checks.
 
 Explicit materializations may accelerate access but are not an independent source
 of canonical history. Collection code must deterministically apply the ordered
@@ -487,16 +520,21 @@ model changes.
 
 ## Tensor values and numerical execution
 
+A Tensor constructor is a GET on the Tensor class path. Its key contains a schema
+and logical contents. A two-field schema declares dense storage. A third field
+declares the sparse axis or requests the default sparse axis with `"sparse"`.
+The route constructs a fresh Tensor in the active transaction's workspace.
+Incoming Tensor data and the constructor both delegate to the collection's dense
+and sparse storage constructors.
+
 Read Tensor metadata with keyless `GET` on `dtype`, `shape`, `ndim`, or
 `size`. The shape is a structural tuple, so its dimensions support keyed reads.
 
 Native sparse nodes use `b-tree` framing and fensor's bounded typed row codec.
 See the [fensor native storage contract](https://github.com/TinyChain-Inc/fensor/blob/main/DESIGN.md#native-storage-and-sources).
 Collection file adapters own dtype tags and byte-format selection, and delegate
-node payloads directly. The legacy packed-byte sparse node tags are retired.
-Stores written with those tags require recreation from logical Tensor values.
-Public Tensor encoding streams logical coordinates and values through its
-transaction-consistent view; it exposes no native storage fields.
+node payloads directly. Public Tensor encoding streams logical coordinates
+and values through its transaction-consistent view without native storage fields.
 fensor supplies ordered sparse contents from indexed candidates or from bounded
 logical requests. Both use the same stream representation for view preparation.
 
@@ -532,17 +570,19 @@ final chunk when needed. Block capacity determines physical conflict boundaries
 and may span rows; reopening preserves the stored geometry.
 
 Complete dense wire payloads are `[[dtype_path, shape], values]`; sparse payloads
-are `[[dtype_path, shape], [[coordinate, value], ...]]`. Literal PUT uses the
-same pair of fields. A sparse entry starts with a coordinate sequence, while a
-complex number starts with a numeric component. An empty contents array denotes
-an all-zero sparse Tensor of positive rank. Sparse entries are ordered and
+are `[[dtype_path, shape], [[coordinate, value], ...]]`. The class-path GET
+constructor takes the same pair of fields and declares sparse layout in its
+schema. A Tensor value can convey sparse layout through its contents. A sparse
+entry starts with a coordinate sequence and a complex number starts with a
+numeric component. An empty contents array denotes an all-zero sparse Tensor
+of positive rank. Sparse entries are ordered and
 unique, and absent coordinates are zero. A nonfinal sparse axis appears as the
 third schema field, including on empty values. Omission selects the final axis
 for sparse values. Terminal consumers can stream full-coordinate entries or
 group occupied prefixes into bounded dense sub-tensors with the trailing shape.
-Both input paths require canonical dtype paths, nonnegative integer dimensions
-and coordinates, and numeric values. Complex pairs require two real numeric
-components. The cast route uses the same canonical dtype references.
+Both input paths require canonical dtype paths, positive integer dimensions,
+nonnegative integer coordinates, and numeric values. Complex pairs require two
+real numeric components. The cast route uses the same canonical dtype references.
 TBON packs shapes, sparse coordinates, and dense values into typed primitive
 arrays. Dense complex arrays interleave real and imaginary components, and each
 sparse complex value stores both components in a typed pair.
@@ -571,6 +611,11 @@ snapshot acquisition or numerical execution. Missing/invalid recognized argument
 retain their ordinary diagnostics, and optional null arguments retain their defaults.
 The single-axis flip route accepts a scalar or singleton list and rejects other
 list cardinalities. Parameter lookup borrows textual keys.
+
+Reduction axes are integer indices. Negative indices count from the end of
+the input shape. Out-of-range or repeated axes after normalization are invalid.
+Omitted axes select every dimension, while an empty list selects none.
+Reducing every axis returns a Number unless `keepdims` retains the dimensions.
 
 Tensor deltas replace complete bounded logical storage blocks, including explicit
 all-zero replacements. Payload and occupied-block changes share the same delta
@@ -618,10 +663,6 @@ account for implicit zeros. Supported forward slices and permutations retain
 indexed planning through owned expressions. Other mappings and computed
 matrix or Fourier results stream logical requests in bounded batches.
 
-Callers select the Tensor literal constructor by its native class path before
-resolving the arguments. `Tensor::from_literal` consumes the resolved native
-key and value and constructs a fresh Tensor.
-
 Tensor inputs use checked dtype conversion before storage or mutation. Sparse
 literal and wire entries must remain nonzero in the declared dtype.
 Native decoding, literals, and copying use unpublished construction owners.
@@ -634,8 +675,7 @@ extra fields are consumed and validated before rejection. This does not change T
 transaction visibility, block coverage, or finalization. Delta copying and
 finalization share the same bounded replacement traversal.
 
-Tensor metadata describes one native storage format with no format-version field
-or migration reader. Strict loading rejects malformed or extra metadata fields.
+Strict loading rejects malformed or extra Tensor metadata fields.
 Payload adapters buffer
 codec chunks with bounded working memory and flush before `FileSave` returns;
 the transactional owner supplies durability through construction and lifecycle.
@@ -703,13 +743,10 @@ range positions. Range reservations retain the native owner's `RangeCollator`;
 complete-key scans and overlays use its explicit `cmp_keys` or `cmp_key_iter`
 methods, which also account for key length. B-tree owns complete-key composition;
 b-table delegates selected-index row ordering to it. Table obtains its full-row
-stream and overlay comparator together from native `Table::rows` with one index
-selection, so comparison and traversal use the same column mapping and direction.
-Native `Table::select` serves
-projection and row-only scans without constructing an unused comparator.
-Existing indexes whose order depends on the former equal-norm grouping must be
-recreated; strict loading rejects incompatible order. There is no migration or
-compatibility reader.
+overlay comparator and guarded batches from b-table. Both use the same native
+index selection, column mapping, and direction.
+
+Strict loading rejects indexes whose stored keys are out of order.
 
 Each Table delta retains the pre-transaction row in deletes and the final row in
 inserts. Repeated mutations preserve the original row, including deletion followed
@@ -739,17 +776,22 @@ not the number of stored rows; Tokio supplies cooperative scheduling. Native
 leaf batches use heap-backed outer storage so inline key capacity does not
 multiply into large stream polling frames.
 
-Table bulk updates and range deletion stage rows in separate owner-local
-storage. They release the input streams before applying the staged rows to
+Table bulk updates and range deletion stage original rows in one temporary
+primary BTree. They release the input streams before applying the staged rows to
 pending state. Source failure leaves pending contents unchanged, while retaining
 the transaction's reservation and unpublished cleanup obligations. Interrupted
-application to pending state still requires rollback. This adds a temporary
-workspace and native index roots per bulk operation rather than buffering rows
-in memory.
+application to pending state still requires rollback. The workspace holds
+one native index and the operation streams rows in and out of it.
 
-Bulk staging retains operation-input rows alongside replacements. Composition
-preserves any earlier transaction-original row before removing prior pending
-insertions and applying the staged final insertions. Restoration installs a
+Table routes accept a nonempty primary-key tuple for a point operation and a
+column map for a selection. A column predicate may be a Value, including a tuple,
+for equality, or a map with named `start` and/or `end` endpoints. Missing or
+null endpoints are unbounded. An `eq`-only map requires its operand to resolve to
+a Value, so a symbolic equality operand cannot become a range. A null selector
+addresses the whole Table. An update requires at least one value column.
+
+Bulk changes preserve any earlier transaction-original row before updating or
+removing prior pending insertions. Restoration installs a
 complete committed-baseline-to-snapshot delta only after construction succeeds.
 Restoration streams the committed baseline and the source through ordinary merged
 readers into an empty replacement delta, rather than copying canonical nodes and

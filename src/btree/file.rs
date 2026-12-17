@@ -17,7 +17,7 @@ use std::{
 use b_tree::{BTreeLock, Range, Schema};
 use collate::{Collate, OverlapsValue};
 use freqfs::DirLock;
-use futures::{StreamExt, TryStreamExt, stream::BoxStream};
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Transact, TxnId};
 use tc_value::{Value, ValueCollator};
@@ -27,12 +27,26 @@ use crate::persistence::{
     NativeDelta, Versions,
     storage::{Allocation, Store},
 };
+use crate::stream::{Overlay, batches};
 
-fn invalid_input_error(message: impl fmt::Display) -> std::io::Error {
-    std::io::Error::new(
-        std::io::ErrorKind::InvalidInput,
-        tc_error::bad_request!("{}", message),
-    )
+fn scan_keys<F: crate::CollectionFile>(
+    tree: &BTreeLock<BTreeSchema, ValueCollator, F>,
+    range: Range<Value>,
+    reverse: bool,
+) -> BoxStream<'static, std::io::Result<b_tree::Key<Value>>> {
+    let source = Arc::new((tree.clone(), range));
+    batches(move |after: Option<b_tree::Key<Value>>| {
+        let source = source.clone();
+        async move {
+            let (tree, range) = &*source;
+            let keys = tree
+                .read()
+                .await
+                .read_batch(range, reverse, after.as_deref())
+                .await?;
+            Ok(keys.last().cloned().map(|next| (keys, next)))
+        }
+    })
 }
 
 #[derive(Copy, Clone, Eq, PartialEq)]
@@ -63,20 +77,6 @@ impl Collate for KeyStreamCollator {
     }
 }
 
-async fn key_stream_in<F: crate::CollectionFile>(
-    tree: &BTreeLock<BTreeSchema, ValueCollator, F>,
-    bounds: (Bound<Value>, Bound<Value>),
-    reverse: bool,
-) -> std::io::Result<b_tree::Keys<Value>> {
-    let view = tree.read().await;
-    let range = Range::with_bounds(Vec::<Value>::new(), bounds);
-    if reverse {
-        view.keys_rev(range).await
-    } else {
-        view.keys(range).await
-    }
-}
-
 async fn contains_key<F: crate::CollectionFile>(
     tree: &BTreeLock<BTreeSchema, ValueCollator, F>,
     key: &[Value],
@@ -87,8 +87,8 @@ async fn contains_key<F: crate::CollectionFile>(
 async fn insert_key<F: crate::CollectionFile>(
     tree: &BTreeLock<BTreeSchema, ValueCollator, F>,
     key: Vec<Value>,
-) -> std::io::Result<()> {
-    tree.write().await.insert(key).await.map(|_| ())
+) -> std::io::Result<bool> {
+    tree.write().await.insert(key).await
 }
 
 async fn delete_key<F: crate::CollectionFile>(
@@ -138,8 +138,7 @@ impl<F: crate::CollectionFile> Delta<F> {
         output: &Self,
         base: Option<&BTreeLock<BTreeSchema, ValueCollator, F>>,
     ) -> std::io::Result<()> {
-        let mut deletes =
-            key_stream_in(&self.deletes, (Bound::Unbounded, Bound::Unbounded), false).await?;
+        let mut deletes = scan_keys(&self.deletes, Range::default(), false);
 
         while let Some(key) = deletes.try_next().await? {
             // A complete prefix needs markers only for keys in the initial base.
@@ -157,8 +156,7 @@ impl<F: crate::CollectionFile> Delta<F> {
         }
 
         drop(deletes);
-        let mut inserts =
-            key_stream_in(&self.inserts, (Bound::Unbounded, Bound::Unbounded), false).await?;
+        let mut inserts = scan_keys(&self.inserts, Range::default(), false);
 
         while let Some(key) = inserts.try_next().await? {
             output.insert(key.into_vec()).await?;
@@ -269,7 +267,7 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
         Ok(owner)
     }
 
-    pub(super) async fn unpublished(
+    async fn unpublished(
         persistent_dir: DirLock<Txn::File>,
         schema: BTreeSchema,
     ) -> std::io::Result<Self> {
@@ -331,7 +329,7 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
         }
     }
 
-    pub(super) async fn finish_creation(&self) -> std::io::Result<()> {
+    async fn finish_creation(&self) -> std::io::Result<()> {
         self.store.initialize().await.map_err(std::io::Error::other)
     }
 
@@ -361,35 +359,34 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
             .read_snapshot(&self.semaphore, txn_id, txn_lock::set::Range::All)
             .await?;
 
-        let stream = Self::visible_keys(self.canonical.clone(), snapshot, bounds, reverse).await?;
+        let stream = self.visible_keys(snapshot, bounds, reverse)?;
         Ok(super::Keys::new(stream, permit))
     }
 
-    async fn visible_keys(
-        canonical: Arc<BTreeLock<BTreeSchema, ValueCollator, Txn::File>>,
+    fn visible_keys(
+        &self,
         snapshot: Vec<Arc<Delta<Txn::File>>>,
         bounds: (Bound<Value>, Bound<Value>),
         reverse: bool,
     ) -> TCResult<BoxStream<'static, TCResult<Vec<Value>>>> {
         let collator = KeyStreamCollator::new(reverse);
 
-        let visible: BoxStream<'static, Result<Vec<Value>, std::io::Error>> =
-            key_stream_in(&canonical, bounds.clone(), reverse)
-                .await?
-                .map_ok(|row| row.into_vec())
-                .boxed();
+        let range = Range::with_bounds(Vec::<Value>::new(), bounds);
+        range.validate(self.canonical.schema().len(), self.canonical.collator())?;
+        let visible = scan_keys(&self.canonical, range.clone(), reverse)
+            .map_ok(|row| row.into_vec())
+            .boxed();
 
-        let mut visible =
-            crate::stream::Overlay::new(collator, visible, |current, incoming, present| {
-                if !present {
-                    *current = incoming;
-                }
-            });
+        let mut visible = Overlay::new(collator, visible, |current, incoming, present| {
+            if !present {
+                *current = incoming;
+            }
+        });
 
-        // Immutable layers are pinned until native streams have been dropped.
+        // Version leases keep the selected layers live until the streams drop.
         for delta in &snapshot {
-            let deletes = key_stream_in(&delta.deletes, bounds.clone(), reverse).await?;
-            let inserts = key_stream_in(&delta.inserts, bounds.clone(), reverse).await?;
+            let deletes = scan_keys(&delta.deletes, range.clone(), reverse);
+            let inserts = scan_keys(&delta.inserts, range.clone(), reverse);
             visible.difference(deletes.map_ok(|row| row.into_vec()).boxed());
             visible.merge(inserts.map_ok(|row| row.into_vec()).boxed());
         }
@@ -409,24 +406,9 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
     {
         BTreeSlice {
             btree: self.clone(),
-            bounds: (
-                Self::clone_bound(range.start_bound()),
-                Self::clone_bound(range.end_bound()),
-            ),
+            bounds: (range.start_bound().cloned(), range.end_bound().cloned()),
             reverse,
         }
-    }
-
-    pub(super) async fn load_literal_row(&self, mut row: Value) -> std::io::Result<()> {
-        let columns = self.schema().columns();
-        super::schema::normalize_row(columns, &mut row).map_err(invalid_input_error)?;
-        let key = match (columns.len(), row) {
-            (1, value) => vec![value],
-            (_, Value::Tuple(values)) => values,
-            _ => unreachable!("validated composite BTree key"),
-        };
-
-        insert_key(&self.canonical, key).await
     }
 
     pub(super) async fn insert_row(&self, txn: &Txn, key: Vec<Value>) -> TCResult<()> {
@@ -530,10 +512,7 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
     where
         R: RangeBounds<Value>,
     {
-        let bounds = (
-            Self::clone_bound(range.start_bound()),
-            Self::clone_bound(range.end_bound()),
-        );
+        let bounds = (range.start_bound().cloned(), range.end_bound().cloned());
 
         Ok(self
             .keys(txn_id, bounds, reverse)
@@ -553,14 +532,6 @@ impl<Txn: crate::StorageContext> BTreeBase<Txn> {
                 }
             })
             .await
-    }
-
-    fn clone_bound(bound: Bound<&Value>) -> Bound<Value> {
-        match bound {
-            Bound::Included(value) => Bound::Included(value.clone()),
-            Bound::Excluded(value) => Bound::Excluded(value.clone()),
-            Bound::Unbounded => Bound::Unbounded,
-        }
     }
 }
 
@@ -637,7 +608,7 @@ impl<Txn: crate::StorageContext> BTreeSlice<Txn> {
                 max_lower_bound(self.bounds.0.clone(), bounds.0),
                 min_upper_bound(self.bounds.1.clone(), bounds.1),
             ),
-            reverse,
+            reverse: self.reverse ^ reverse,
         }
     }
 
@@ -673,17 +644,12 @@ impl<F: crate::CollectionFile> NativeDelta for Delta<F> {
     }
 
     async fn units(&self) -> std::io::Result<u64> {
-        let mut units = 0u64;
-        for tree in [&self.inserts, &self.deletes] {
-            let mut keys = key_stream_in(tree, (Bound::Unbounded, Bound::Unbounded), false).await?;
-            while keys.try_next().await?.is_some() {
-                units = units
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
-            }
-        }
-
-        Ok(units)
+        let range = Range::<&Value>::default();
+        let inserts = self.inserts.read().await.count(&range).await?;
+        let deletes = self.deletes.read().await.count(&range).await?;
+        inserts
+            .checked_add(deletes)
+            .ok_or_else(|| std::io::Error::other("native version size overflow"))
     }
 }
 
@@ -722,6 +688,26 @@ impl<Txn: crate::StorageContext> Transact for BTreeBase<Txn> {
     }
 }
 
+impl<Txn: crate::StorageContext> BTree<Txn> {
+    pub(crate) async fn from_rows(
+        dir: DirLock<Txn::File>,
+        schema: BTreeSchema,
+        rows: impl Stream<Item = TCResult<Vec<Value>>> + Send,
+        check_inserted: impl Fn(bool) -> TCResult<()> + Send,
+    ) -> TCResult<Self> {
+        let tree = BTreeBase::unpublished(dir, schema).await?;
+        let mut rows = std::pin::pin!(rows);
+        while let Some(mut key) = rows.try_next().await? {
+            super::schema::normalize_key(tree.schema().columns(), &mut key)?;
+            let inserted = insert_key(&tree.canonical, key).await?;
+            check_inserted(inserted)?;
+        }
+
+        tree.finish_creation().await?;
+        Ok(Self::File(tree))
+    }
+}
+
 impl<Txn: crate::StorageContext> crate::CopyFrom<&BTree<Txn>> for BTree<Txn> {
     type Txn = Txn;
 
@@ -736,16 +722,8 @@ impl<Txn: crate::StorageContext> crate::CopyFrom<&BTree<Txn>> for BTree<Txn> {
             ));
         }
 
-        let schema = source.schema().clone();
-
-        let target = BTreeBase::unpublished(dir, schema).await?;
-        let mut keys = source.keys(txn.id()).await?;
-        while let Some(key) = keys.try_next().await? {
-            insert_key(&target.canonical, key).await?;
-        }
-
-        target.finish_creation().await?;
-        Ok(Self::File(target))
+        let keys = source.keys(txn.id()).await?;
+        Self::from_rows(dir, source.schema().clone(), keys, |_| Ok(())).await
     }
 }
 
@@ -780,24 +758,13 @@ impl<Txn: crate::StorageContext> crate::Restore for BTreeBase<Txn> {
                 .versions
                 .try_read_snapshot(&source.semaphore, id, txn_lock::set::Range::All)?;
 
-        let stream = Self::visible_keys(
-            source.canonical.clone(),
-            source_snapshot,
-            (Bound::Unbounded, Bound::Unbounded),
-            false,
-        )
-        .await?;
+        let stream =
+            source.visible_keys(source_snapshot, (Bound::Unbounded, Bound::Unbounded), false)?;
 
         let mut keys = super::Keys::new(stream, source_permit);
         let storage = self.store.allocate().await?;
         let delta = Delta::create(schema, storage).await?;
-        let mut baseline = Self::visible_keys(
-            self.canonical.clone(),
-            base,
-            (Bound::Unbounded, Bound::Unbounded),
-            false,
-        )
-        .await?;
+        let mut baseline = self.visible_keys(base, (Bound::Unbounded, Bound::Unbounded), false)?;
 
         while let Some(key) = baseline.try_next().await? {
             insert_key(&delta.deletes, key).await?;

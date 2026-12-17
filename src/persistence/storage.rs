@@ -16,7 +16,6 @@ const BASE: &str = "base";
 const VERSIONS: &str = "versions";
 const COMMITS: &str = "commits";
 const ROOT: &str = "collection";
-const FORMAT: u8 = 1;
 
 /// Opaque native publication metadata, delegated by the caller's file codec.
 #[derive(Clone, Debug)]
@@ -54,7 +53,6 @@ impl<'en> en::ToStream<'en> for CollectionMetadata {
         use en::IntoStream;
         match &self.0 {
             Record::Root(cutoff, runs) => (
-                FORMAT,
                 0u8,
                 cutoff,
                 en::SeqStream::from(futures::stream::iter(
@@ -63,7 +61,7 @@ impl<'en> en::ToStream<'en> for CollectionMetadata {
             )
                 .into_stream(encoder),
             Record::Commit(version) => {
-                (FORMAT, 1u8, version.through, &version.id, version.units).into_stream(encoder)
+                (1u8, version.through, &version.id, version.units).into_stream(encoder)
             }
         }
     }
@@ -74,12 +72,6 @@ impl de::FromStream for CollectionMetadata {
 
     async fn from_stream<D: de::Decoder>(_: (), decoder: &mut D) -> Result<Self, D::Error> {
         let mut fields = decoder.open_container(de::Kind::Seq, None).await?;
-        let format = u8::from_stream((), decoder).await?;
-        decoder.finish_child(&mut fields).await?;
-        if format != FORMAT {
-            return Err(de::Error::custom("unsupported collection metadata format"));
-        }
-
         let tag = u8::from_stream((), decoder).await?;
         decoder.finish_child(&mut fields).await?;
         let record = match tag {
@@ -120,7 +112,7 @@ impl de::FromStream for CollectionMetadata {
                 decoder.finish_child(&mut fields).await?;
                 Record::Commit(Version { through, id, units })
             }
-            _ => return Err(de::Error::custom("invalid collection metadata format")),
+            _ => return Err(de::Error::custom("unknown collection metadata record kind")),
         };
 
         if fields.slot() != de::Slot::End {

@@ -6,6 +6,7 @@ use destream::{
 };
 use futures::{Stream, TryStreamExt};
 use number_general::{NumberClass, NumberInstance, NumberType};
+use tc_error::TCResult;
 use tc_value::{Value, ValueType};
 
 use crate::{
@@ -14,6 +15,21 @@ use crate::{
     table::{Table, schema as table_schema},
     tensor::Tensor,
 };
+
+impl CollectionType {
+    /// Encode the payload of an authored collection from its schema and logical rows.
+    pub fn encode_rows<'en, E: en::Encoder<'en>>(
+        self,
+        schema: Value,
+        rows: impl Stream<Item = TCResult<Value>> + Send + 'en,
+        encoder: E,
+    ) -> Result<E::Ok, E::Error> {
+        match self {
+            Self::Tensor(_) => crate::tensor::encode_rows(schema, rows, encoder),
+            Self::BTree(_) | Self::Table(_) => encode_payload(schema, rows, encoder),
+        }
+    }
+}
 
 // JSON integer tokens carry neither width nor signedness, and real tokens
 // arrive as f64. Recover the declared representation without changing the value.
@@ -43,7 +59,7 @@ pub(crate) fn normalize_column(expected: &ValueType, value: &mut Value) -> bool 
 }
 
 /// Encode the logical payload, propagating source failures as encoding errors.
-pub fn encode_payload<'en, E, S, I, R, Err>(
+pub(crate) fn encode_payload<'en, E, S, I, R, Err>(
     schema: S,
     rows: I,
     encoder: E,

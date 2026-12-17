@@ -8,7 +8,6 @@ use safecast::{CastFrom, TryCastFrom, TryCastInto};
 use tc_ir::{Map, NetworkTime, Scalar, Transact, Transaction, TxnId};
 use tc_value::{Value, ValueType};
 
-use super::selector::KeyOrRange;
 use crate::btree::StorageConfig;
 use crate::collection::CollectionSchema;
 use crate::table::{Column, PersistentTable, Table, TableSchema};
@@ -128,15 +127,6 @@ impl crate::CollectionState for State {
         }
     }
 
-    fn into_map(self) -> tc_error::TCResult<Map<Self>> {
-        match self {
-            Self::Map(map) => Ok(map),
-            _ => Err(tc_error::TCError::bad_request(
-                "table test state is not a map",
-            )),
-        }
-    }
-
     fn into_tensor(self) -> tc_error::TCResult<crate::tensor::Tensor<Self::Txn>> {
         Err(tc_error::TCError::bad_request(
             "table test state is not a tensor",
@@ -239,29 +229,6 @@ async fn make_literal_table_with_data(txn: &MockTxn) -> Table<MockTxn> {
     destream_json::try_decode(txn.clone(), destream_json::encode(payload).unwrap())
         .await
         .unwrap()
-}
-
-// ── Route resolution ──────────────────────────────────────────
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn route_resolves_all_paths() {
-    Box::pin(async {
-        let (_root, table) = make_table_with_data().await;
-        assert!(tc_ir::Route::<State>::route(&table, &[]).is_some(), "root");
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("columns")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("contains")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("count")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("insert")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("is_empty")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("key_columns")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("key_names")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("limit")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("order")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("select")]).is_some());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("unknown")]).is_none());
-        assert!(tc_ir::Route::<State>::route(&table, &[segment("count"), segment("x")]).is_none());
-    })
-    .await;
 }
 
 // ── Schema roundtrip ──────────────────────────────────────────
@@ -512,7 +479,7 @@ async fn malformed_table_decoding_precedes_native_table_creation() {
                 };
 
                 assert!(result.is_err());
-                let owner = txn.context().await.unwrap();
+                let owner = txn.workspace().await.unwrap();
                 assert!(owner.read().await.is_empty());
             }
         }
@@ -901,7 +868,7 @@ async fn get_limit() {
                 assert_eq!(limited.is_empty(txn.id()).await.unwrap(), expected == 0);
             }
 
-            let context = txn.context().await.unwrap();
+            let context = txn.workspace().await.unwrap();
             let held = context.write().await;
             for limit in [
                 Value::from(-1_i64),
@@ -1133,13 +1100,13 @@ async fn put_update_range() {
         let (_root, table) = make_table_with_data().await;
         let handler = tc_ir::Route::<State>::route(&table, &[]).expect("root");
 
-        let key_selector = Value::Tuple(vec![Value::Tuple(vec![
-            Value::from("id"),
-            Value::Tuple(vec![
-                Value::Tuple(vec![Value::from("in"), Value::from(1_u64)]),
-                Value::Tuple(vec![Value::from("ex"), Value::from(3_u64)]),
-            ]),
-        ])]);
+        let key_selector = Scalar::Map(Map::from_iter([(
+            "id".parse().expect("Id"),
+            Scalar::Map(Map::from_iter([(
+                "end".parse().unwrap(),
+                Value::Tuple(vec!["ex".into(), 3_u64.into()]).into(),
+            )])),
+        )]));
 
         let mut value_map = Map::new();
         value_map.insert(
@@ -1149,7 +1116,7 @@ async fn put_update_range() {
 
         handler.put().expect("PUT handler")(
             &txn,
-            Scalar::Value(key_selector),
+            key_selector,
             State::from(Scalar::Map(value_map)),
         )
         .await
@@ -1203,10 +1170,8 @@ async fn update_direct_method() {
     .await;
 }
 
-// ── POST handler ──────────────────────────────────────────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn post_slice() {
+async fn get_slice() {
     Box::pin(async {
         use tc_value::Value;
 
@@ -1217,17 +1182,27 @@ async fn post_slice() {
         let mut req = Map::new();
         req.insert(
             "id".parse().expect("id"),
-            State::from(Scalar::Value(Value::Tuple(vec![
-                Value::Tuple(vec![Value::from("in"), Value::from(1_u64)]),
-                Value::Tuple(vec![Value::from("ex"), Value::from(3_u64)]),
-            ]))),
+            Scalar::Map(Map::from_iter([
+                (
+                    "start".parse().unwrap(),
+                    Value::Tuple(vec!["in".into(), 1_u64.into()]).into(),
+                ),
+                (
+                    "end".parse().unwrap(),
+                    Value::Tuple(vec!["ex".into(), 3_u64.into()]).into(),
+                ),
+            ])),
         );
 
-        let resp = handler.post().expect("POST handler")(&txn, req)
+        let resp = handler.get().expect("GET handler")(&txn, Scalar::Map(req))
             .await
             .expect("response");
 
-        assert!(matches!(resp, State::Collection(_)));
+        let State::Collection(slice) = resp else {
+            panic!("expected a Table slice");
+        };
+
+        assert_eq!(slice.count(txn.id()).await.expect("slice count"), 2);
     })
     .await;
 }
@@ -1235,21 +1210,58 @@ async fn post_slice() {
 // ── DELETE handler ────────────────────────────────────────────
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn delete_key() {
+async fn delete_tuple_valued_key() {
     Box::pin(async {
-        use tc_value::Value;
-
         let txn = MockTxn::fresh(30);
-        let (_root, table) = make_table_with_data().await;
-        let handler = tc_ir::Route::<State>::route(&table, &[]).expect("root");
+        let root = init_root("tuple-key").await;
+        let (persistent, _) = load_roots(&root);
+        let schema = TableSchema::new(
+            vec![Column {
+                name: "id".parse().expect("id"),
+                dtype: ValueType::Tuple,
+            }],
+            vec![],
+            vec![],
+            StorageConfig::default(),
+        )
+        .expect("schema");
 
-        let req = Scalar::Value(Value::Tuple(vec![Value::from(2_u64)]));
-        handler.delete().expect("DELETE handler")(&txn, req)
+        let table = Table::from(
+            PersistentTable::try_new(persistent, schema)
+                .await
+                .expect("table"),
+        );
+
+        let key = Value::Tuple(vec![Value::from("id"), Value::from(2_u64)]);
+        let matching = Value::Tuple(vec![Value::None, Value::None]);
+        table
+            .insert_row(&txn, vec![key.clone()], vec![])
             .await
-            .expect("delete ok");
+            .expect("insert");
+        table
+            .insert_row(&txn, vec![matching.clone()], vec![])
+            .await
+            .expect("insert");
 
-        let row = table.read_row(tx(30), &[Value::from(2_u64)]).await.unwrap();
-        assert!(row.is_none(), "row should be deleted");
+        let handler = tc_ir::Route::<State>::route(&table, &[]).expect("root");
+        let selector = Scalar::Map(Map::from_iter([("id".parse().unwrap(), matching.into())]));
+        handler.delete().expect("DELETE handler")(&txn, selector)
+            .await
+            .expect("delete by tuple equality");
+        assert_eq!(table.count(txn.id()).await.unwrap(), 1);
+        assert!(
+            table
+                .contains_row(txn.id(), std::slice::from_ref(&key))
+                .await
+                .unwrap()
+        );
+
+        let handler = tc_ir::Route::<State>::route(&table, &[]).expect("root");
+        handler.delete().expect("DELETE handler")(&txn, Value::Tuple(vec![key]).into())
+            .await
+            .expect("delete");
+
+        assert!(table.is_empty(txn.id()).await.expect("is empty"));
     })
     .await;
 }
@@ -1276,54 +1288,38 @@ async fn delete_all_truncates() {
     .await;
 }
 
-// ── KeyOrRange parsing ────────────────────────────────────────
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn key_or_range_all() {
+async fn invalid_delete_selectors_do_not_mutate_rows() {
     Box::pin(async {
-        use tc_value::Value;
-
+        let txn = MockTxn::fresh(30);
         let (_root, table) = make_table_with_data().await;
-        let kor = KeyOrRange::try_from_value(table.schema(), Value::None).expect("parse None");
-        assert!(matches!(kor, KeyOrRange::All));
-    })
-    .await;
-}
+        let selectors = [
+            Scalar::Map(Map::from_iter([(
+                "id".parse().unwrap(),
+                Value::from("oops").into(),
+            )])),
+            Scalar::Map(Map::from_iter([(
+                "label".parse().unwrap(),
+                Value::from(123_u64).into(),
+            )])),
+            Scalar::Value(Value::Tuple(vec![])),
+            Scalar::Value(Value::Tuple(vec![Value::Tuple(vec![
+                Value::from("id"),
+                Value::from(1_u64),
+            ])])),
+            Scalar::Map(Map::new()),
+        ];
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn key_or_range_key() {
-    Box::pin(async {
-        use tc_value::Value;
-
-        let (_root, table) = make_table_with_data().await;
-        let kor =
-            KeyOrRange::try_from_value(table.schema(), Value::Tuple(vec![Value::from(1_u64)]))
-                .expect("parse key");
-
-        match kor {
-            KeyOrRange::Key(key) => assert_eq!(key, vec![Value::from(1_u64)]),
-            other => panic!("expected Key, got {other:?}"),
+        for selector in selectors {
+            let handler = tc_ir::Route::<State>::route(&table, &[]).expect("root");
+            assert!(
+                handler.delete().expect("DELETE handler")(&txn, selector)
+                    .await
+                    .is_err()
+            );
         }
-    })
-    .await;
-}
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-async fn key_or_range_range() {
-    Box::pin(async {
-        use tc_value::Value;
-
-        let (_root, table) = make_table_with_data().await;
-        let selector = Value::Tuple(vec![Value::Tuple(vec![
-            Value::from("id"),
-            Value::Tuple(vec![
-                Value::Tuple(vec![Value::from("in"), Value::from(1_u64)]),
-                Value::Tuple(vec![Value::from("ex"), Value::from(3_u64)]),
-            ]),
-        ])]);
-
-        let kor = KeyOrRange::try_from_value(table.schema(), selector).expect("parse range");
-        assert!(matches!(kor, KeyOrRange::Range(_)));
+        assert_eq!(table.count(txn.id()).await.expect("count"), 3);
     })
     .await;
 }
@@ -1355,32 +1351,21 @@ async fn insert_is_strict_and_is_empty_is_direct() {
     Box::pin(async {
         let txn = MockTxn::fresh(30);
         let (_root, table) = make_table_with_data().await;
-        let insert =
-            tc_ir::Route::<State>::route(&table, &[segment("insert")]).expect("insert route");
+        let insert = || {
+            tc_ir::Route::<State>::route(&table, &[])
+                .unwrap()
+                .put()
+                .unwrap()
+        };
 
-        let params: Map<State> = [
-            (
-                "key".parse().expect("key id"),
-                State::from(Value::Tuple(vec![Value::from(4_u64)])),
-            ),
-            (
-                "values".parse().expect("values id"),
-                State::from(Value::Tuple(vec![Value::from("delta")])),
-            ),
-        ]
-        .into_iter()
-        .collect();
+        let row = State::from(Value::Tuple(vec![
+            Value::Tuple(vec![Value::from(4_u64)]),
+            Value::Tuple(vec![Value::from("delta")]),
+        ]));
 
-        let key = Scalar::Value(Value::Tuple(vec![Value::from(4_u64)]));
-        let values = params
-            .get(&"values".parse::<tc_ir::Id>().expect("values id"))
-            .unwrap()
-            .clone();
-
-        insert.put().expect("PUT handler")(&txn, key.clone(), values.clone())
+        insert()(&txn, Scalar::default(), row.clone())
             .await
             .expect("insert row");
-
         assert!(
             table
                 .contains_row(tx(30), &[Value::from(4_u64)])
@@ -1388,10 +1373,7 @@ async fn insert_is_strict_and_is_empty_is_direct() {
                 .unwrap()
         );
 
-        let insert =
-            tc_ir::Route::<State>::route(&table, &[segment("insert")]).expect("insert route");
-
-        let duplicate = insert.put().expect("PUT handler")(&txn, key, values).await;
+        let duplicate = insert()(&txn, Scalar::default(), row).await;
         assert!(
             duplicate.is_err(),
             "strict insert must reject a visible key"
@@ -1445,7 +1427,7 @@ async fn literal_slice_update_and_truncate_stream_through_delegated_storage() {
         .await
         .expect_err("returned slices are read-only");
 
-        assert!(rejected.to_string().contains("cannot update"));
+        assert_eq!(rejected.code(), tc_error::ErrorKind::BadRequest);
         assert_eq!(
             table
                 .read_row(txn.id(), &[1_u64.into()])
@@ -1527,14 +1509,13 @@ async fn invalid_literal_replacement_preserves_the_row_and_indexes() {
         )
         .unwrap();
 
-        let native =
-            PersistentTable::try_new(txn.subcontext_unique().context().await.unwrap(), schema)
-                .await
-                .unwrap();
+        let native = PersistentTable::try_new(txn.create_dir().await.unwrap(), schema)
+            .await
+            .unwrap();
 
         for (key, value) in [(1_u64, "alpha"), (2, "beta")] {
             native
-                .load_literal_row(vec![key.into(), value.into()])
+                .upsert_row(&txn, vec![key.into()], vec![value.into()])
                 .await
                 .unwrap();
         }

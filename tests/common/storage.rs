@@ -2,7 +2,6 @@
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use freqfs::DirLock;
@@ -62,8 +61,6 @@ impl Drop for TempRoot {
 pub struct TestTxn {
     id: TxnId,
     root: DirLock<PersistentFile>,
-    path: Vec<String>,
-    next: Arc<AtomicU64>,
     // Last field: release the directory handle before the cleanup owner.
     temp: Option<Arc<TempRoot>>,
 }
@@ -73,8 +70,6 @@ impl TestTxn {
         Self {
             id,
             root,
-            path: Vec::new(),
-            next: Arc::new(AtomicU64::new(0)),
             temp: None,
         }
     }
@@ -89,6 +84,14 @@ impl TestTxn {
         let mut txn = Self::new(id, root);
         txn.temp = Some(temp.clone());
         (temp, txn)
+    }
+
+    pub async fn workspace(&self) -> TCResult<DirLock<PersistentFile>> {
+        Ok(self
+            .root
+            .write()
+            .await
+            .get_or_create_dir(self.id.to_string())?)
     }
 
     pub fn with_id(&self, id: TxnId) -> Self {
@@ -123,26 +126,7 @@ impl StorageContext for TestTxn {
         error
     }
 
-    async fn context(&self) -> TCResult<DirLock<PersistentFile>> {
-        let mut dir = self.root.clone();
-        for name in std::iter::once(self.id.to_string()).chain(self.path.clone()) {
-            let next = dir.write().await.get_or_create_dir(name)?;
-            dir = next;
-        }
-
-        Ok(dir)
-    }
-
-    fn subcontext(&self, name: impl Into<String>) -> Self {
-        let mut child = self.clone();
-        child.path.push(name.into());
-        child
-    }
-
-    fn subcontext_unique(&self) -> Self {
-        self.subcontext(format!(
-            "value-{}",
-            self.next.fetch_add(1, Ordering::Relaxed)
-        ))
+    async fn create_dir(&self) -> TCResult<DirLock<Self::File>> {
+        Ok(self.workspace().await?.write().await.create_dir_unique()?.1)
     }
 }

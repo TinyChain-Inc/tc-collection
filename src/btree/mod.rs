@@ -87,13 +87,14 @@ impl<Txn: crate::StorageContext> BTree<Txn> {
     }
 
     /// Select a read-only view, including when the selected range is unbounded.
-    pub fn slice(&self, bounds: (Bound<Value>, Bound<Value>), reverse: bool) -> Self {
+    pub fn slice(&self, mut bounds: (Bound<Value>, Bound<Value>), reverse: bool) -> TCResult<Self> {
+        self.schema().validate_range(&mut bounds)?;
         let slice = match self {
             Self::File(btree) => btree.slice(bounds, reverse),
             Self::Slice(slice) => slice.slice(bounds, reverse),
         };
 
-        Self::Slice(Box::new(slice))
+        Ok(Self::Slice(Box::new(slice)))
     }
 
     pub async fn keys(&self, txn_id: TxnId) -> tc_error::TCResult<crate::btree::Keys> {

@@ -1,23 +1,19 @@
 use std::ops::Bound;
 
+use number_general::Number;
 use pathlink::PathSegment;
-use safecast::{CastInto, TryCastFrom};
+use safecast::TryCastInto;
 use tc_error::{TCError, TCResult};
-use tc_ir::{Id, Map};
+use tc_ir::{Id, Map, Scalar};
 use tc_value::Value;
 
 use super::BTree;
-use crate::Collection;
-use crate::route::CollectionState;
-
-type BTreeBounds = (Bound<Value>, Bound<Value>);
+use crate::{Collection, CollectionState};
 
 struct BTreeHandler<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct Contains<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct Count<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 struct IsEmpty<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
-struct Slice<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
-struct Insert<'a, Txn: crate::StorageContext>(&'a BTree<Txn>);
 
 impl<S, Txn> tc_ir::Route<S> for BTree<Txn>
 where
@@ -31,8 +27,6 @@ where
                 "contains" => Some(Box::new(Contains(self))),
                 "count" => Some(Box::new(Count(self))),
                 "is_empty" => Some(Box::new(IsEmpty(self))),
-                "slice" => Some(Box::new(Slice(self))),
-                "insert" => Some(Box::new(Insert(self))),
                 _ => None,
             },
             _ => None,
@@ -41,62 +35,55 @@ where
 }
 
 impl<Txn: crate::StorageContext> BTree<Txn> {
-    fn slice_from_key<S: CollectionState>(&self, key: S) -> TCResult<Self> {
-        if key.is_none() {
-            Ok(if self.is_persistent() {
+    fn slice_from_key(&self, key: Scalar) -> TCResult<Self> {
+        if matches!(key, Scalar::Value(Value::None)) {
+            if self.is_persistent() {
                 self.slice((Bound::Unbounded, Bound::Unbounded), false)
             } else {
-                self.clone()
-            })
+                Ok(self.clone())
+            }
         } else {
-            let (bounds, reverse) = slice_bounds_from_state(key)?;
-            Ok(self.slice(bounds, reverse))
+            let Scalar::Map(mut map) = key else {
+                return Err(TCError::bad_request("expected a BTree slice selector map"));
+            };
+
+            let start = take_bound(&mut map, "start", Bound::Included)?;
+            let end = take_bound(&mut map, "end", Bound::Excluded)?;
+            let reverse_id: Id = "reverse".parse().expect("fixed selector field");
+            let reverse = match map.remove(&reverse_id) {
+                None => false,
+                Some(Scalar::Value(Value::Number(Number::Bool(reverse)))) => reverse.into(),
+                Some(other) => {
+                    return Err(TCError::bad_request(format!(
+                        "expected BTree reverse boolean, found {other:?}"
+                    )));
+                }
+            };
+
+            if let Some(field) = map.keys().next() {
+                return Err(TCError::bad_request(format!(
+                    "unknown BTree slice field: {field}"
+                )));
+            }
+
+            self.slice((start, end), reverse)
         }
     }
 }
 
-fn row_from_state<S: CollectionState>(state: S, context: &str) -> TCResult<Vec<Value>> {
-    let value = Value::try_cast_from(state.into_scalar()?, |_| {
-        TCError::bad_request(format!("expected {context} values"))
-    })?;
-
-    match value {
-        Value::Tuple(row) => Ok(row),
-        _ => Err(TCError::bad_request(format!("expected {context} tuple"))),
-    }
-}
-
-fn slice_bounds_from_state<S: CollectionState>(key: S) -> TCResult<(BTreeBounds, bool)> {
-    let map = key.into_map()?;
-    let start = bound_from_map(&map, "start", Bound::Included)?;
-    let end = bound_from_map(&map, "end", Bound::Excluded)?;
-    let reverse_id: Id = "reverse".parse().expect("fixed reverse id");
-    let reverse = map
-        .get(&reverse_id)
-        .cloned()
-        .map(|value| value.into_value())
-        .transpose()?
-        .map(|value| match value {
-            Value::Number(number) => Ok(number.cast_into()),
-            other => Err(TCError::bad_request(format!(
-                "expected BTree reverse boolean, found {other:?}"
-            ))),
-        })
-        .transpose()?
-        .unwrap_or(false);
-
-    Ok(((start, end), reverse))
-}
-
-fn bound_from_map<S: CollectionState>(
-    map: &Map<S>,
+fn take_bound(
+    map: &mut Map<Scalar>,
     name: &str,
     bound: fn(Value) -> Bound<Value>,
 ) -> TCResult<Bound<Value>> {
-    let id: Id = name.parse().expect("fixed bound id");
-    match map.get(&id).cloned() {
-        Some(value) if !value.is_none() => Ok(bound(value.into_value()?)),
-        _ => Ok(Bound::Unbounded),
+    let id: Id = name.parse().expect("fixed selector field");
+    match map.remove(&id) {
+        None | Some(Scalar::Value(Value::None)) => Ok(Bound::Unbounded),
+        Some(value) => value
+            .try_cast_into(|value| {
+                TCError::bad_request(format!("invalid BTree {name} bound: {value:?}"))
+            })
+            .map(bound),
     }
 }
 
@@ -112,8 +99,27 @@ where
         Some(Box::new(move |_txn, key| {
             Box::pin(async move {
                 self.0
-                    .slice_from_key(S::from(key))
+                    .slice_from_key(key)
                     .map(|view| S::from(Collection::from(view)))
+            })
+        }))
+    }
+
+    fn put<'txn>(self: Box<Self>) -> Option<tc_ir::PutHandler<'a, 'txn, S>>
+    where
+        'txn: 'a,
+    {
+        Some(Box::new(move |txn, key, row| {
+            Box::pin(async move {
+                if !matches!(key, Scalar::Value(Value::None)) {
+                    return Err(TCError::bad_request("BTree insert expects a null key"));
+                }
+
+                let key = self.0.schema().row(row.into_scalar()?)?;
+                self.0
+                    .insert_row(txn, key)
+                    .await
+                    .map_err(|error| txn.storage_error(error))
             })
         }))
     }
@@ -124,18 +130,11 @@ where
     {
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
+                let key = self.0.schema().row(key)?;
                 self.0
-                    .persistent()?
-                    .delete_row(txn, row_from_state(S::from(key), "BTree row")?)
+                    .delete_row(txn, key)
                     .await
-                    .map_err(|error| {
-                        let error = txn.storage_error(error);
-                        if error.requires_recovery() {
-                            error
-                        } else {
-                            TCError::bad_request(error)
-                        }
-                    })
+                    .map_err(|error| txn.storage_error(error))
             })
         }))
     }
@@ -152,10 +151,9 @@ where
     {
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
+                let key = self.0.schema().row(key)?;
                 Ok(S::from(Value::from(
-                    self.0
-                        .contains_row(txn.id(), &row_from_state(S::from(key), "BTree row")?)
-                        .await?,
+                    self.0.contains_row(txn.id(), &key).await?,
                 )))
             })
         }))
@@ -173,7 +171,7 @@ where
     {
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
-                let view = self.0.slice_from_key(S::from(key))?;
+                let view = self.0.slice_from_key(key)?;
                 Ok(S::from(Value::from(view.count(txn.id()).await?)))
             })
         }))
@@ -191,58 +189,8 @@ where
     {
         Some(Box::new(move |txn, key| {
             Box::pin(async move {
-                let view = self.0.slice_from_key(S::from(key))?;
+                let view = self.0.slice_from_key(key)?;
                 Ok(S::from(Value::from(view.is_empty(txn.id()).await?)))
-            })
-        }))
-    }
-}
-
-impl<'a, S, Txn> tc_ir::Handler<'a, S> for Slice<'a, Txn>
-where
-    S: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
-{
-    fn get<'txn>(self: Box<Self>) -> Option<tc_ir::GetHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |_txn, key| {
-            Box::pin(async move {
-                let (bounds, reverse) = slice_bounds_from_state(S::from(key))?;
-                Ok(S::from(Collection::from(self.0.slice(bounds, reverse))))
-            })
-        }))
-    }
-}
-
-impl<'a, S, Txn> tc_ir::Handler<'a, S> for Insert<'a, Txn>
-where
-    S: CollectionState<Txn = Txn>,
-    Txn: crate::StorageContext,
-{
-    fn put<'txn>(self: Box<Self>) -> Option<tc_ir::PutHandler<'a, 'txn, S>>
-    where
-        'txn: 'a,
-    {
-        Some(Box::new(move |txn, key, row| {
-            Box::pin(async move {
-                if !S::from(key).is_none() {
-                    return Err(TCError::bad_request("BTree insert expects a null key"));
-                }
-
-                self.0
-                    .persistent()?
-                    .insert_row(txn, row_from_state(row, "BTree row")?)
-                    .await
-                    .map_err(|error| {
-                        let error = txn.storage_error(error);
-                        if error.requires_recovery() {
-                            error
-                        } else {
-                            TCError::bad_request(error)
-                        }
-                    })
             })
         }))
     }

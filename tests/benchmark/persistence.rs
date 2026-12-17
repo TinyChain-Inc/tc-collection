@@ -60,7 +60,7 @@ async fn create(txn: &TestTxn, table: bool) -> Collection<TestTxn> {
         )
     };
 
-    Collection::create(txn.subcontext_unique().context().await.unwrap(), schema)
+    Collection::create(txn.create_dir().await.unwrap(), schema)
         .await
         .unwrap()
 }
@@ -387,7 +387,7 @@ async fn capture() {
             .unwrap();
 
             let tensor = crate::tensor::fixture::create::<TestTxn>(
-                txn.subcontext_unique().context().await.unwrap(),
+                txn.create_dir().await.unwrap(),
                 schema,
                 fensor::MAX_BLOCK_CAPACITY,
             )
@@ -419,7 +419,7 @@ async fn capture() {
 }
 
 async fn measure_capture(source: &Collection<TestTxn>, txn: &TestTxn, workload: &str) {
-    let destination = txn.subcontext_unique().context().await.unwrap();
+    let destination = txn.create_dir().await.unwrap();
     let start = Instant::now();
     let captured = Collection::copy_from(txn, destination, source)
         .await

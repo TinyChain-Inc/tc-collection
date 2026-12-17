@@ -17,14 +17,16 @@ use crate::{
     decode::{Rows, require_field},
 };
 
+mod dense;
 mod items;
-mod literal;
 mod view;
 mod wire;
 
+pub use dense::DenseBlock;
 pub use items::{TensorItem, TensorItems};
-pub use literal::TensorLiteral;
 pub use view::TensorView;
+
+use wire::{Contents, DenseBlocks};
 
 /// The declared Tensor schema and contents framing, before layout inference.
 pub struct TensorHeader {
@@ -58,15 +60,6 @@ impl TensorHeader {
             contents,
             size,
         })
-    }
-
-    /// Return the logical schema before inferring any omitted axis.
-    pub fn schema_value(&self) -> Value {
-        Schema::value(
-            self.schema.dtype,
-            &self.schema.shape,
-            self.schema.wire_axis(),
-        )
     }
 
     /// Resolve the layout, retaining any first-row delimiter opened by the probe.
@@ -677,6 +670,25 @@ impl<Txn: StorageContext> de::FromStream for Tensor<Txn> {
 }
 
 impl<Txn: StorageContext> Tensor<Txn> {
+    /// Load semantic rows into a fresh Tensor using the declared layout.
+    pub(crate) async fn from_rows(
+        txn: &Txn,
+        schema: Value,
+        rows: impl futures::Stream<Item = TCResult<Value>> + Send,
+    ) -> TCResult<Self> {
+        let (dtype, shape, axis) = crate::TensorType.parse_schema(schema)?;
+        match axis {
+            Some(axis) => {
+                let entries = rows.map(|row| sparse_row(row?));
+                Self::from_sparse(txn, dtype, shape, axis, entries).await
+            }
+            None => {
+                let values = dense_rows(shape.iter().product(), rows);
+                Self::from_dense(txn, dtype, shape, values).await
+            }
+        }
+    }
+
     /// Allocate a fresh dense literal from a pull-driven stream of numbers.
     pub async fn from_dense(
         txn: &Txn,
@@ -707,4 +719,80 @@ impl<Txn: StorageContext> Tensor<Txn> {
             })).await?
         }, dtype => return Err(TCError::bad_request(format!("unsupported Tensor dtype {dtype}")))))
     }
+}
+
+fn dense_rows<'a>(
+    remaining: u64,
+    rows: impl futures::Stream<Item = TCResult<Value>> + Send + 'a,
+) -> impl futures::Stream<Item = TCResult<Number>> + Send + 'a {
+    stream::try_unfold(
+        (rows.boxed(), remaining),
+        |(mut rows, mut remaining)| async move {
+            if let Some(row) = rows.try_next().await? {
+                take_dense(&mut remaining)?;
+                Ok(Some((row_number(row)?, (rows, remaining))))
+            } else if remaining == 0 {
+                Ok(None)
+            } else {
+                Err(TCError::bad_request("incomplete dense Tensor contents"))
+            }
+        },
+    )
+}
+
+fn row_number(value: Value) -> TCResult<Number> {
+    match value {
+        Value::Number(value) => Ok(value),
+        Value::Tuple(pair) => match pair.as_slice() {
+            [Value::Number(re), Value::Number(im)] => complex_value(*re, *im),
+            _ => Err(TCError::bad_request("expected numeric Tensor value")),
+        },
+        _ => Err(TCError::bad_request("expected numeric Tensor value")),
+    }
+}
+
+fn sparse_row(row: Value) -> TCResult<(Vec<u64>, Number)> {
+    let Value::Tuple(fields) = row else {
+        return Err(TCError::bad_request("expected sparse [coordinate, value]"));
+    };
+
+    let [Value::Tuple(coord), value]: [Value; 2] = fields
+        .try_into()
+        .map_err(|_| TCError::bad_request("expected sparse [coordinate, value]"))?
+    else {
+        return Err(TCError::bad_request("expected sparse coordinates"));
+    };
+
+    let coord = coord
+        .into_iter()
+        .map(|index| match index {
+            Value::Number(index) => dimension(index),
+            _ => Err(TCError::bad_request("expected a sparse coordinate index")),
+        })
+        .collect::<TCResult<_>>()?;
+    Ok((coord, row_number(value)?))
+}
+
+pub(crate) fn encode_rows<'en, E: destream::en::Encoder<'en>>(
+    schema: Value,
+    rows: impl futures::Stream<Item = TCResult<Value>> + Send + 'en,
+    encoder: E,
+) -> Result<E::Ok, E::Error> {
+    use destream::en::{Error, IntoStream};
+
+    let (dtype, shape, axis) = crate::TensorType
+        .parse_schema(schema)
+        .map_err(E::Error::custom)?;
+    let contents = if axis.is_some() {
+        Contents::Sparse(rows.map(move |row| {
+            let (coord, value) = sparse_row(row?)?;
+            Ok((coord, cast_dense(dtype, value)?))
+        }))
+    } else {
+        let values =
+            dense_rows(shape.iter().product(), rows).map(move |value| cast_dense(dtype, value?));
+        Contents::Dense(DenseBlocks::from_values(dtype, values).map_err(E::Error::custom)?)
+    };
+
+    (Schema::new(dtype, shape.into_vec(), axis), contents).into_stream(encoder)
 }

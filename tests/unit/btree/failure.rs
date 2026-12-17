@@ -25,7 +25,7 @@ impl<Txn: StorageContext> BTree<Txn> {
 async fn immutable_access_does_not_wait_for_transaction_state() {
     let (_root, txn) = setup().await;
     let tree = BTree::<Txn>::try_with_schema(
-        txn.subcontext_unique().context().await.unwrap(),
+        txn.create_dir().await.unwrap(),
         BTreeSchema::try_from(vec![BTreeColumnSchema {
             name: "id".into(),
             dtype: tc_value::ValueType::Number(tc_value::NumberType::Number),
@@ -61,7 +61,7 @@ async fn point_miss_and_scan_setup_survive_compaction() {
 
     Box::pin(async {
         let (_, txn) = setup().await;
-        let tree = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+        let tree = BTree::<Txn>::new(txn.create_dir().await.unwrap())
             .await
             .unwrap();
 
@@ -101,17 +101,12 @@ async fn point_miss_and_scan_setup_survive_compaction() {
         assert_eq!(read.await.unwrap(), Some(true));
         assert!(tree.contains_row(later.id(), &[1u64.into()]).await.unwrap());
 
-        let keys: Vec<_> = BTree::<Txn>::visible_keys(
-            tree.canonical.clone(),
-            snapshot,
-            (Bound::Unbounded, Bound::Unbounded),
-            false,
-        )
-        .await
-        .unwrap()
-        .try_collect()
-        .await
-        .unwrap();
+        let keys: Vec<_> = tree
+            .visible_keys(snapshot, (Bound::Unbounded, Bound::Unbounded), false)
+            .unwrap()
+            .try_collect()
+            .await
+            .unwrap();
 
         assert_eq!(keys, vec![vec![1u64.into()], vec![2u64.into()]]);
     })
@@ -135,17 +130,13 @@ async fn restoration_and_reinsertion_preserve_numeric_representation() {
     }];
 
     let schema = BTreeSchema::try_from(columns).unwrap();
-    let target = BTree::<Txn>::try_with_schema(
-        txn.subcontext_unique().context().await.unwrap(),
-        schema.clone(),
-    )
-    .await
-    .unwrap();
+    let target = BTree::<Txn>::try_with_schema(txn.create_dir().await.unwrap(), schema.clone())
+        .await
+        .unwrap();
 
-    let source =
-        BTree::<Txn>::try_with_schema(txn.subcontext_unique().context().await.unwrap(), schema)
-            .await
-            .unwrap();
+    let source = BTree::<Txn>::try_with_schema(txn.create_dir().await.unwrap(), schema)
+        .await
+        .unwrap();
 
     target
         .insert_row(&txn, vec![Value::from(0u64)])
@@ -221,7 +212,7 @@ async fn equal_norm_keys_preserve_identity_and_hash_through_finalization() {
     }];
 
     let tree = BTree::<Txn>::try_with_schema(
-        txn.subcontext_unique().context().await.unwrap(),
+        txn.create_dir().await.unwrap(),
         BTreeSchema::try_from(schema).unwrap(),
     )
     .await
@@ -288,7 +279,7 @@ async fn equal_norm_keys_preserve_identity_and_hash_through_finalization() {
 async fn interrupted_tree_mutation_is_discarded_by_rollback() {
     Box::pin(async {
         let (_, txn) = setup().await;
-        let tree = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+        let tree = BTree::<Txn>::new(txn.create_dir().await.unwrap())
             .await
             .unwrap();
 
@@ -345,7 +336,7 @@ async fn deep_visible_versions_use_normal_worker_stacks() {
                 cache.load(root.to_path_buf()).unwrap(),
             );
 
-            let collection = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+            let collection = BTree::<Txn>::new(txn.create_dir().await.unwrap())
                 .await
                 .unwrap();
 
@@ -387,7 +378,7 @@ async fn deep_visible_versions_use_normal_worker_stacks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn point_lookup_skips_shadowed_corruption() {
     let (_root, txn) = setup().await;
-    let dir = txn.subcontext_unique().context().await.unwrap();
+    let dir = txn.create_dir().await.unwrap();
     let tree = BTree::<Txn>::new(dir.clone()).await.unwrap();
     let canonical = tree.canonical.clone();
     super::insert_key(&canonical, vec![0u64.into()])
@@ -444,8 +435,8 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
         };
 
         for reverse in [false, true] {
-            let left = make(txn.subcontext_unique().context().await.unwrap()).await;
-            let right = make(txn.subcontext_unique().context().await.unwrap()).await;
+            let left = make(txn.create_dir().await.unwrap()).await;
+            let right = make(txn.create_dir().await.unwrap()).await;
             seed(left.clone(), txn.clone(), 1).await;
             seed(right.clone(), txn.clone(), 2).await;
             let (target, source) = if reverse {
@@ -519,9 +510,9 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
             source.rollback(&txn.id()).await.unwrap();
         }
 
-        let dir = txn.subcontext_unique().context().await.unwrap();
+        let dir = txn.create_dir().await.unwrap();
         let target = make(dir.clone()).await;
-        let source = make(txn.subcontext_unique().context().await.unwrap()).await;
+        let source = make(txn.create_dir().await.unwrap()).await;
         seed(target.clone(), txn.at(9), 1).await;
         target.commit(txn.at(9).id()).await.unwrap();
         target.finalize(&txn.at(9).id()).await.unwrap();
@@ -568,9 +559,9 @@ async fn restoration_self_and_conflicting_sources_are_bounded() {
 async fn empty_restore_rejects_late_older_inserts_after_reopen() {
     Box::pin(async {
         let (_root, txn) = setup().await;
-        let dir = txn.subcontext_unique().context().await.unwrap();
+        let dir = txn.create_dir().await.unwrap();
         let target = BTree::<Txn>::new(dir.clone()).await.unwrap();
-        let source = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+        let source = BTree::<Txn>::new(txn.create_dir().await.unwrap())
             .await
             .unwrap();
         let restored = txn.at(12);
@@ -605,8 +596,8 @@ async fn restoration_source_failure_preserves_pending_data() {
     Box::pin(async {
         let (_, txn) = setup().await;
         let make = |dir| async move { BTree::<Txn>::new(dir).await.unwrap() };
-        let target = make(txn.subcontext_unique().context().await.unwrap()).await;
-        let source_dir = txn.subcontext_unique().context().await.unwrap();
+        let target = make(txn.create_dir().await.unwrap()).await;
+        let source_dir = txn.create_dir().await.unwrap();
         let source = make(source_dir.clone()).await;
         target.insert_row(&txn, vec![3_u64.into()]).await.unwrap();
         let native = source_dir.read().await.get_dir("base").cloned().unwrap();
@@ -652,7 +643,7 @@ async fn restoration_source_failure_preserves_pending_data() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn finalized_reads_revalidate_admission_and_snapshot_capture() {
     let (_root, txn) = setup().await;
-    let owner = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+    let owner = BTree::<Txn>::new(txn.create_dir().await.unwrap())
         .await
         .unwrap();
 
@@ -766,7 +757,7 @@ async fn write_admission_rejects_decisions_without_reservations() {
     let id = |n| TxnId::from_parts("1".parse().unwrap(), n);
     for finalized in [false, true] {
         let (_root, txn) = setup().await;
-        let owner = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+        let owner = BTree::<Txn>::new(txn.create_dir().await.unwrap())
             .await
             .unwrap();
 
@@ -827,7 +818,7 @@ async fn guarded_stream_termination_releases_source_and_permit() {
 
     for case in ["native", "eof", "drop", "pending"] {
         let (_root, txn) = setup().await;
-        let owner = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+        let owner = BTree::<Txn>::new(txn.create_dir().await.unwrap())
             .await
             .unwrap();
 
@@ -903,7 +894,7 @@ async fn guarded_stream_termination_releases_source_and_permit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn synchronous_read_admission_preserves_conflicts_and_release() {
     let (_root, txn) = setup().await;
-    let owner = BTree::<Txn>::new(txn.subcontext_unique().context().await.unwrap())
+    let owner = BTree::<Txn>::new(txn.create_dir().await.unwrap())
         .await
         .unwrap();
 

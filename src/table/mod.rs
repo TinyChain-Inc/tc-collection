@@ -1,7 +1,7 @@
 //! Transactional Table implementation split by concern:
 //! - `schema`: table schema validation, key/column encoding, and index definitions.
 //! - `file`: runtime behavior, transaction state, and query/mutation logic.
-//! - `stream`: permit-bound row stream with lazy `limit`/`select` transforms.
+//! - `stream`: permit-bound row stream with lazy limits and validated projections.
 //! - `view`: lazy view structs (`TableSlice`, `Limited`, `Selection`).
 //! - `route`: Table-owned route handlers and selector parsing.
 //! - `tests`: behavioral regression coverage for transactional visibility semantics.
@@ -55,7 +55,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
     /// Return an alias with read access only, including for a full-table read.
     pub(crate) fn read_view(&self) -> Self {
         match self {
-            Self::File(table) => table.slice(Range::default(), &[], false),
+            Self::File(table) => table.order_by(&[], false),
             _ => self.clone(),
         }
     }
@@ -63,7 +63,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
     fn persistent(&self) -> TCResult<&PersistentTable<Txn>> {
         match self {
             Self::File(table) => Ok(table),
-            _ => Err(TCError::bad_request("expected a persistent Table owner")),
+            _ => Err(TCError::bad_request("cannot mutate a read-only Table view")),
         }
     }
 
@@ -115,27 +115,15 @@ impl<Txn: crate::StorageContext> Table<Txn> {
     }
 
     async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
-        match self {
-            Self::File(table) => table.contains_row(txn_id, key).await,
-            Self::Slice(table) => table.read_row(txn_id, key).await.map(|row| row.is_some()),
-            _ => Err(TCError::bad_request(
-                "cannot test membership of this Table view",
-            )),
-        }
+        Ok(self.read_row(txn_id, key).await?.is_some())
     }
 
     pub async fn count(&self, id: TxnId) -> TCResult<u64> {
-        match self {
-            Self::File(table) => table.count(id).await,
-            _ => Ok(self.rows(id).await?.try_count().await?),
-        }
+        Ok(self.rows(id).await?.try_count().await?)
     }
 
     pub async fn is_empty(&self, id: TxnId) -> TCResult<bool> {
-        match self {
-            Self::File(table) => table.is_empty(id).await,
-            _ => Ok(self.rows(id).await?.try_is_empty().await?),
-        }
+        Ok(self.rows(id).await?.try_is_empty().await?)
     }
 
     pub(crate) async fn upsert_row(
@@ -144,10 +132,7 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         key: Vec<Value>,
         values: Vec<Value>,
     ) -> TCResult<()> {
-        match self {
-            Self::File(table) => table.upsert_row(txn, key, values).await,
-            _ => Err(TCError::bad_request("cannot mutate a read-only Table view")),
-        }
+        self.persistent()?.upsert_row(txn, key, values).await
     }
 
     pub(crate) async fn insert_row(
@@ -156,37 +141,19 @@ impl<Txn: crate::StorageContext> Table<Txn> {
         key: Vec<Value>,
         values: Vec<Value>,
     ) -> TCResult<()> {
-        match self {
-            Self::File(table) => table.insert_row(txn, key, values).await,
-            _ => Err(TCError::bad_request(
-                "cannot insert into a read-only Table view",
-            )),
-        }
+        self.persistent()?.insert_row(txn, key, values).await
     }
 
     async fn delete_row(&self, txn: &Txn, key: Vec<Value>) -> TCResult<()> {
-        match self {
-            Self::File(table) => table.delete_row(txn, key).await,
-            _ => Err(TCError::bad_request(
-                "cannot delete a row from a read-only Table view",
-            )),
-        }
+        self.persistent()?.delete_row(txn, key).await
     }
 
     async fn truncate(&self, txn: &Txn, range: Range<Id, Value>) -> TCResult<()> {
-        match self {
-            Self::File(table) => table.truncate(txn, range).await,
-            _ => Err(TCError::bad_request(
-                "cannot truncate a read-only Table view",
-            )),
-        }
+        self.persistent()?.truncate(txn, range).await
     }
 
     async fn update(&self, txn: &Txn, range: Range<Id, Value>, values: Map<Value>) -> TCResult<()> {
-        match self {
-            Self::File(table) => table.update(txn, range, values).await,
-            _ => Err(TCError::bad_request("cannot update a read-only Table view")),
-        }
+        self.persistent()?.update(txn, range, values).await
     }
 }
 

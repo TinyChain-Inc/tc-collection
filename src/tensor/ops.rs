@@ -18,11 +18,17 @@ use super::{Shape, Tensor, TensorAccess, TensorReduceResult};
 use crate::StorageContext;
 
 fn reduction_axes(shape: &[u64], axes: Option<Vec<usize>>) -> TCResult<fensor::Axes> {
-    let axes = axes
+    let axes: fensor::Axes = axes
         .map(Into::into)
         .unwrap_or_else(|| (0..shape.len()).collect());
 
-    fensor::reduction_axes(shape.len(), axes).map_err(TCError::bad_request)
+    let count = axes.len();
+    let axes = fensor::reduction_axes(shape.len(), axes).map_err(TCError::bad_request)?;
+    if axes.len() != count {
+        return Err(TCError::bad_request("duplicate Tensor reduction axis"));
+    }
+
+    Ok(axes)
 }
 
 macro_rules! native_binary {

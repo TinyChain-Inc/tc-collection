@@ -84,7 +84,7 @@ pub(super) async fn run() {
                 )
                 .unwrap();
 
-                let dir = txn.subcontext_unique().context().await.unwrap();
+                let dir = txn.create_dir().await.unwrap();
                 let tensor = crate::tensor::fixture::create::<Txn>(dir, schema, capacity)
                     .boxed()
                     .await

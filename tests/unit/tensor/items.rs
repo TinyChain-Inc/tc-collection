@@ -28,6 +28,7 @@ async fn dense_slice_survives_dropping_a_pending_next() {
         pause_after_first(1u64.into(), 2u64.into(), vec![3u64.into(), 4u64.into()]);
     let mut slices = TensorItems::dense(NumberType::UInt(UIntType::U64), vec![2, 2], values)
         .into_items(None, 1024)
+        .map_err(|failure| failure.0)
         .unwrap();
 
     assert!(slices.try_next().now_or_never().is_none());
@@ -40,7 +41,7 @@ async fn dense_slice_survives_dropping_a_pending_next() {
 
         assert_eq!(slice.shape(), &[2]);
         for (index, value) in expected.into_iter().enumerate() {
-            assert_eq!(slice.row(index), Some((None, Number::from(value))));
+            assert_eq!(slice.get(index), Some(Number::from(value)));
         }
     }
 
@@ -57,6 +58,7 @@ async fn sparse_block_survives_dropping_a_pending_next() {
 
     let mut blocks = TensorItems::sparse(NumberType::UInt(UIntType::U64), vec![2, 2], 0, entries)
         .into_items(Some(false), 1024)
+        .map_err(|failure| failure.0)
         .unwrap();
 
     assert!(blocks.try_next().now_or_never().is_none());
@@ -70,7 +72,7 @@ async fn sparse_block_survives_dropping_a_pending_next() {
         assert_eq!(key, [prefix as u64]);
         assert_eq!(block.shape(), &[2]);
         for (index, value) in expected.into_iter().enumerate() {
-            assert_eq!(block.row(index), Some((None, Number::from(value))));
+            assert_eq!(block.get(index), Some(Number::from(value)));
         }
     }
 

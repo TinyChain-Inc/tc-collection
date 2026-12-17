@@ -9,10 +9,10 @@ use std::fmt;
 use std::marker::PhantomData;
 use std::sync::Arc;
 
-use b_table::{IndexSchema, Range, Row, TableLock};
+use b_table::{Range, Row, TableLock};
+use b_tree::BTreeLock;
 use freqfs::DirLock;
-use futures::stream::BoxStream;
-use futures::{StreamExt, TryStreamExt};
+use futures::{Stream, StreamExt, TryStreamExt, stream::BoxStream};
 use tc_error::{TCError, TCResult};
 use tc_ir::{Id, Transact, TxnId};
 use tc_value::{Value, ValueCollator};
@@ -23,33 +23,41 @@ use super::stream::Rows;
 use super::view::TableSlice;
 use crate::persistence::storage::{Allocation, Store};
 use crate::persistence::{NativeDelta, Versions};
+use crate::stream::{Overlay, batches};
 
 type RowsResult = std::io::Result<BoxStream<'static, Result<Row<Value>, std::io::Error>>>;
 type TableFile<F> = TableLock<TableSchema, TableIndexSchema, ValueCollator, F>;
 
-async fn row_stream<F: crate::CollectionFile>(
+fn scan_rows<F: crate::CollectionFile>(
     table: &TableFile<F>,
     range: Range<Id, Value>,
     order: &[Id],
     reverse: bool,
-) -> RowsResult {
-    let view = table.read().await;
-    // Keep native scan setup out of enclosing mutation futures. Its inline
-    // frame otherwise overflows normal worker stacks through Service and Chain.
-    Box::pin(view.select(range, order, reverse, table.schema().primary().columns())).await
+) -> BoxStream<'static, std::io::Result<Row<Value>>> {
+    let source = Arc::new((table.clone(), range, order.to_vec()));
+    batches(move |after: Option<b_tree::Key<Value>>| {
+        let source = source.clone();
+        async move {
+            let (table, range, order) = &*source;
+            table
+                .read()
+                .await
+                .read_batch(range.clone(), order, reverse, after.as_deref())
+                .await
+        }
+    })
 }
 
 async fn upsert<F: crate::CollectionFile>(
     table: &TableFile<F>,
     key: Vec<Value>,
     values: Vec<Value>,
-) -> std::io::Result<()> {
+) -> std::io::Result<bool> {
     table
         .write()
         .await
         .upsert(key, values)
         .await
-        .map(|_| ())
         .map_err(|error| {
             if error.requires_recovery() {
                 freqfs::IntegrityError::mark(std::io::Error::other(error))
@@ -146,29 +154,38 @@ impl<F: crate::CollectionFile> Delta<F> {
     }
 
     async fn add_to_deletes(&self, key: Vec<Value>, values: Vec<Value>) -> std::io::Result<()> {
-        upsert(&self.deletes, key, values).await
+        upsert(&self.deletes, key, values).await.map(|_| ())
     }
 
     async fn already_deleted(&self, key: &[Value]) -> std::io::Result<bool> {
         self.deletes.contains(key).await
     }
 
-    // Consume staged changes only after the input snapshot releases its guards.
+    async fn preserve_original(
+        &self,
+        key: &[Value],
+        values: impl FnOnce() -> Vec<Value> + Send,
+    ) -> std::io::Result<()> {
+        if !self.is_changed(key).await? {
+            self.add_to_deletes(key.to_vec(), values()).await?;
+        }
+
+        Ok(())
+    }
+
+    // Compose deltas in transaction order during finalization.
     async fn apply_to_pending(&self, pending: &Self) -> std::io::Result<()> {
         let key_len = self.inserts.schema().key().len();
-        let mut deletes = row_stream(&self.deletes, Range::default(), &[], false).await?;
+        let mut deletes = scan_rows(&self.deletes, Range::default(), &[], false);
         while let Some(row) = deletes.try_next().await? {
             let mut key = row.into_vec();
             let values = key.split_off(key_len);
-            if !pending.is_changed(&key).await? {
-                pending.add_to_deletes(key.clone(), values).await?;
-            }
-
+            pending.preserve_original(&key, || values).await?;
             pending.delete_from_inserts(&key).await?;
         }
 
         drop(deletes);
-        let mut inserts = row_stream(&self.inserts, Range::default(), &[], false).await?;
+        let mut inserts = scan_rows(&self.inserts, Range::default(), &[], false);
         while let Some(row) = inserts.try_next().await? {
             let mut key = row.into_vec();
             let values = key.split_off(key_len);
@@ -230,7 +247,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         Ok(owner)
     }
 
-    pub(super) async fn unpublished(
+    async fn unpublished(
         persistent_dir: DirLock<Txn::File>,
         schema: TableSchema,
     ) -> std::io::Result<Self> {
@@ -265,11 +282,13 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         persistent.validate().await?;
         let versions = Versions::load(&store, |storage| {
             let schema = schema.clone();
-            async move {
+            // Native validation and counting both carry file-read futures.
+            // Keep the recovery callback off the caller's polling stack.
+            Box::pin(async move {
                 let delta = Delta::load(schema, storage).await?;
                 let units = delta.units().await?;
                 Ok((delta, units))
-            }
+            })
         })
         .await
         .map_err(std::io::Error::other)?;
@@ -292,7 +311,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         }
     }
 
-    pub(super) async fn finish_creation(&self) -> std::io::Result<()> {
+    async fn finish_creation(&self) -> std::io::Result<()> {
         self.store.initialize().await.map_err(std::io::Error::other)
     }
 
@@ -310,25 +329,26 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         self.canonical.schema()
     }
 
-    pub(super) async fn load_literal_row(&self, mut row: Vec<Value>) -> std::io::Result<()> {
-        if row.len() != self.schema().column_count() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "invalid Table row",
-            ));
+    pub(crate) async fn from_rows(
+        dir: DirLock<Txn::File>,
+        schema: TableSchema,
+        rows: impl Stream<Item = TCResult<Vec<Value>>> + Send,
+        check_inserted: impl Fn(bool) -> TCResult<()> + Send,
+    ) -> TCResult<Self> {
+        let table = Self::unpublished(dir, schema).await?;
+        let schema = table.schema();
+        let mut rows = std::pin::pin!(rows);
+        while let Some(mut key) = rows.try_next().await? {
+            super::schema::normalize_row(&mut key, schema.primary().column_types())?;
+            let values = key.split_off(schema.key().len());
+            let inserted = upsert(&table.canonical, key, values).await?;
+            check_inserted(inserted)?;
         }
 
-        let values = row.split_off(self.schema().key().len());
-        upsert(&self.canonical, row, values).await
+        table.finish_creation().await?;
+        Ok(table)
     }
 
-    /// Inspect an unpublished copy target without registering transaction reads.
-    pub(super) async fn contains_literal_key(&self, key: &[Value]) -> std::io::Result<bool> {
-        self.canonical.contains(key).await
-    }
-
-    /// Sync the canonical (persistent) state to disk.
-    ///
     pub async fn upsert_row(&self, txn: &Txn, key: Vec<Value>, values: Vec<Value>) -> TCResult<()> {
         let txn_id = txn.id();
         let key = b_table::Schema::validate_key(self.schema(), key)?;
@@ -357,7 +377,7 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
             .try_acquire_write_permit(txn_id, txn_lock::set::Range::One(Arc::new(key.clone())))?;
 
         if self.resolve_row(txn_id, &key, true).await?.is_some() {
-            return Err(tc_error::TCError::bad_request(format!(
+            return Err(TCError::bad_request(format!(
                 "cannot insert Table row: key {key:?} already exists"
             )));
         }
@@ -385,12 +405,13 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
 
     pub async fn read_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<Option<Row<Value>>> {
         self.versions.check_readable(txn_id)?;
+        let key = Arc::new(b_table::Schema::validate_key(self.schema(), key.to_vec())?);
         let _permit = self
             .semaphore
-            .read(txn_id, txn_lock::set::Range::One(Arc::new(key.to_vec())))
+            .read(txn_id, txn_lock::set::Range::One(key.clone()))
             .await?;
 
-        self.resolve_row(txn_id, key, true).await
+        self.resolve_row(txn_id, &key, true).await
     }
 
     pub async fn contains_row(&self, txn_id: TxnId, key: &[Value]) -> TCResult<bool> {
@@ -398,24 +419,16 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
     }
 
     pub async fn count(&self, txn_id: TxnId) -> TCResult<u64> {
-        self.count_in(txn_id, Range::default()).await
-    }
-
-    pub async fn is_empty(&self, txn_id: TxnId) -> TCResult<bool> {
-        self.is_empty_in(txn_id, Range::default()).await
-    }
-
-    pub async fn count_in(&self, txn_id: TxnId, range: Range<Id, Value>) -> TCResult<u64> {
         Ok(self
-            .rows(txn_id, range, &[], false)
+            .rows(txn_id, Range::default(), &[], false)
             .await?
             .try_count()
             .await?)
     }
 
-    pub async fn is_empty_in(&self, txn_id: TxnId, range: Range<Id, Value>) -> TCResult<bool> {
+    pub async fn is_empty(&self, txn_id: TxnId) -> TCResult<bool> {
         Ok(self
-            .rows(txn_id, range, &[], false)
+            .rows(txn_id, Range::default(), &[], false)
             .await?
             .try_is_empty()
             .await?)
@@ -436,12 +449,24 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         order: &[Id],
         reverse: bool,
     ) -> TCResult<Rows> {
+        let range = self.schema().validate_range(range)?;
+        self.rows_in_validated_range(txn_id, range, order, reverse)
+            .await
+    }
+
+    pub(super) async fn rows_in_validated_range(
+        &self,
+        txn_id: TxnId,
+        range: Range<Id, Value>,
+        order: &[Id],
+        reverse: bool,
+    ) -> TCResult<Rows> {
         let (permit, snapshot) = self
             .versions
             .read_snapshot(&self.semaphore, txn_id, txn_lock::set::Range::All)
             .await?;
 
-        let stream = self.visible_rows(snapshot, range, order, reverse).await?;
+        let stream = self.visible_rows(snapshot, range, order, reverse)?;
 
         Ok(Rows::new(stream, permit))
     }
@@ -450,30 +475,41 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
     ///
     /// The view is structural — it holds no row data. Row streaming, count,
     /// and containment checks delegate to this table with the view's bounds.
-    pub fn slice(&self, range: Range<Id, Value>, order: &[Id], reverse: bool) -> Table<Txn> {
-        Table::Slice(TableSlice::new(
+    pub fn slice(
+        &self,
+        range: Range<Id, Value>,
+        order: &[Id],
+        reverse: bool,
+    ) -> TCResult<Table<Txn>> {
+        let range = self.schema().validate_range(range)?;
+        Ok(Table::Slice(TableSlice::new(
             self.clone(),
             range,
             order.to_vec(),
             reverse,
-        ))
+        )))
     }
 
     /// Create an ordered view over this table using the given `columns`.
     ///
     /// Equivalent to `slice(Range::default(), columns, reverse)`.
     pub fn order_by(&self, columns: &[Id], reverse: bool) -> Table<Txn> {
-        self.slice(Range::default(), columns, reverse)
+        Table::Slice(TableSlice::new(
+            self.clone(),
+            Range::default(),
+            columns.to_vec(),
+            reverse,
+        ))
     }
 
     /// Create a row-cap view that yields at most `n` rows.
     pub fn limit(&self, n: u64) -> Table<Txn> {
-        self.slice(Range::default(), &[], false).limit(n)
+        Table::from(self.clone()).limit(n)
     }
 
     /// Create a column-projection view that yields only `columns`.
     pub fn select(&self, columns: &[Id]) -> tc_error::TCResult<Table<Txn>> {
-        self.slice(Range::default(), &[], false).select(columns)
+        Table::from(self.clone()).select(columns)
     }
 
     /// Update all visible rows in `range` at `txn_id` with the given column
@@ -489,116 +525,86 @@ impl<Txn: crate::StorageContext> PersistentTable<Txn> {
         range: Range<Id, Value>,
         values: tc_ir::Map<Value>,
     ) -> TCResult<()> {
-        let txn_id = txn.id();
-        let value_columns = self.schema().values();
-        for (name, value) in &values {
-            let position = value_columns
-                .iter()
-                .position(|column| column == name)
-                .ok_or_else(|| TCError::bad_request(format!("cannot update key column {name}")))?;
-
-            let expected = &b_table::Schema::primary(self.schema()).column_types()
-                [self.schema().key().len() + position];
-
-            if !expected.accepts(&value.class()) {
-                return Err(TCError::bad_request(format!(
-                    "value column {name} expected {expected:?}"
-                )));
-            }
-        }
-
-        let key_len = self.schema().key().len();
-
-        let _permit = self.try_acquire_write_permit(txn_id, txn_lock::set::Range::All)?;
-
-        let snapshot = self.versions.visible_versions(txn_id)?;
-        let staged = Box::pin(Delta::create(
-            self.schema().clone(),
-            self.store.allocate().await?,
-        ))
-        .await?;
-
-        let mut visible = self.visible_rows(snapshot, range, &[], false).await?;
-
-        while let Some(mut row) = visible.try_next().await? {
-            staged
-                .add_to_deletes(row[..key_len].to_vec(), row[key_len..].to_vec())
-                .await?;
-
-            for (i, name) in value_columns.iter().enumerate() {
-                if let Some(value) = values.get(name) {
-                    row[key_len + i] = value.clone();
-                }
-            }
-
-            let mut key = row.into_vec();
-            let updated_values = key.split_off(key_len);
-
-            staged.upsert(key, updated_values).await?;
-        }
-
-        drop(visible);
-        let pending = self.pending_delta_for_txn(txn).await?;
-        // Mutating pending while scanning its inserts would cross native lock
-        // domains and could invalidate traversal. Merge only after the scan drops.
-        Box::pin(staged.apply_to_pending(&pending)).await?;
-        Ok(())
+        let updates = self.schema().validate_updates(values)?;
+        self.mutate_rows(txn, range, Some(updates)).await
     }
 
-    /// Delete all visible rows in `range` at `txn_id`.
-    ///
-    /// Rows stream into delegated staging storage before removal from pending
-    /// state, so the input guards are released before publication. A single
-    /// whole-table write permit covers the operation without collecting rows
-    /// in memory.
+    /// Stage range deletions under the same reservation as a bulk update.
     pub async fn truncate(&self, txn: &Txn, range: Range<Id, Value>) -> TCResult<()> {
-        let txn_id = txn.id();
-        let key_len = self.schema().key().len();
+        self.mutate_rows(txn, range, None).await
+    }
 
+    async fn mutate_rows(
+        &self,
+        txn: &Txn,
+        range: Range<Id, Value>,
+        updates: Option<Vec<(usize, Value)>>,
+    ) -> TCResult<()> {
+        let range = self.schema().validate_range(range)?;
+        let key_len = self.schema().key().len();
+        let txn_id = txn.id();
         let _permit = self.try_acquire_write_permit(txn_id, txn_lock::set::Range::All)?;
 
         let snapshot = self.versions.visible_versions(txn_id)?;
-        let staged = Box::pin(Delta::create(
-            self.schema().clone(),
-            self.store.allocate().await?,
-        ))
+        let staging = self.store.allocate().await?;
+        let staged = BTreeLock::create(
+            self.schema().primary().clone(),
+            ValueCollator::default(),
+            staging.dir().clone(),
+        )
         .await?;
 
-        let mut visible = self.visible_rows(snapshot, range, &[], false).await?;
-
-        while let Some(row) = visible.try_next().await? {
-            let mut key = row.into_vec();
-            let values = key.split_off(key_len);
-
-            staged.add_to_deletes(key, values).await?;
+        {
+            let mut tree = staged.write().await;
+            let mut visible = self.visible_rows(snapshot, range, &[], false)?;
+            while let Some(row) = visible.try_next().await? {
+                tree.insert(row.into_vec()).await?;
+            }
         }
 
-        drop(visible);
+        // The source scan may have been reading the pending inserts.
         let pending = self.pending_delta_for_txn(txn).await?;
-        Box::pin(staged.apply_to_pending(&pending)).await?;
+        let mut rows = staged
+            .read()
+            .await
+            .keys(b_tree::Range::<Value>::default())
+            .await?;
+        while let Some(row) = rows.try_next().await? {
+            let mut key = row.into_vec();
+            let mut values = key.split_off(key_len);
+            pending.preserve_original(&key, || values.clone()).await?;
+            if let Some(updates) = &updates {
+                for (i, update) in updates {
+                    values[*i] = update.clone();
+                }
+
+                pending.upsert(key, values).await?;
+            } else {
+                pending.delete_from_inserts(&key).await?;
+            }
+        }
+
         Ok(())
     }
 
-    async fn visible_rows(
+    fn visible_rows(
         &self,
         snapshot: Vec<Arc<Delta<Txn::File>>>,
         range: Range<Id, Value>,
         order: &[Id],
         reverse: bool,
     ) -> RowsResult {
-        let (base, collator) = {
-            let native = self.canonical.read().await;
-            Box::pin(native.rows(range.clone(), order, reverse)).await?
-        };
+        let collator = self.canonical.row_collator(&range, order, reverse)?;
+        let base = scan_rows(&self.canonical, range.clone(), order, reverse);
 
-        let mut visible = crate::stream::Overlay::new(collator, base, |current, incoming, _| {
+        let mut visible = Overlay::new(collator, base, |current, incoming, _| {
             *current = incoming;
         });
 
-        // Immutable layers are pinned until native streams have been dropped.
+        // Version leases keep the selected layers live until the streams drop.
         for delta in &snapshot {
-            let deletes = row_stream(&delta.deletes, range.clone(), order, reverse).await?;
-            let inserts = row_stream(&delta.inserts, range.clone(), order, reverse).await?;
+            let deletes = scan_rows(&delta.deletes, range.clone(), order, reverse);
+            let inserts = scan_rows(&delta.inserts, range.clone(), order, reverse);
             visible.difference(deletes);
             visible.merge(inserts);
         }
@@ -670,17 +676,11 @@ impl<F: crate::CollectionFile> NativeDelta for Delta<F> {
     }
 
     async fn units(&self) -> std::io::Result<u64> {
-        let mut units = 0u64;
-        for table in [&self.inserts, &self.deletes] {
-            let mut rows = row_stream(table, Range::default(), &[], false).await?;
-            while rows.try_next().await?.is_some() {
-                units = units
-                    .checked_add(1)
-                    .ok_or_else(|| std::io::Error::other("native version size overflow"))?;
-            }
-        }
-
-        Ok(units)
+        let inserts = self.inserts.read().await.count(Range::default()).await?;
+        let deletes = self.deletes.read().await.count(Range::default()).await?;
+        inserts
+            .checked_add(deletes)
+            .ok_or_else(|| std::io::Error::other("native version size overflow"))
     }
 }
 
@@ -730,9 +730,7 @@ impl<Txn: crate::StorageContext> crate::Restore for PersistentTable<Txn> {
         }
 
         if !self.schema().same_semantics(source.schema()) {
-            return Err(tc_error::TCError::bad_request(
-                "Table restoration schema mismatch",
-            ));
+            return Err(TCError::bad_request("Table restoration schema mismatch"));
         }
 
         let _permit = self.try_acquire_write_permit(id, txn_lock::set::Range::All)?;
@@ -748,17 +746,13 @@ impl<Txn: crate::StorageContext> crate::Restore for PersistentTable<Txn> {
                 .versions
                 .try_read_snapshot(&source.semaphore, id, txn_lock::set::Range::All)?;
 
-        let stream = source
-            .visible_rows(source_snapshot, Range::default(), &[], false)
-            .await?;
+        let stream = source.visible_rows(source_snapshot, Range::default(), &[], false)?;
 
         let mut rows = Rows::new(stream, source_permit);
         let storage = self.store.allocate().await?;
         let delta = Delta::create(self.schema().clone(), storage).await?;
         let key_len = self.schema().key().len();
-        let mut baseline = self
-            .visible_rows(base, Range::default(), &[], false)
-            .await?;
+        let mut baseline = self.visible_rows(base, Range::default(), &[], false)?;
 
         while let Some(row) = baseline.try_next().await? {
             let mut key = row.into_vec();
