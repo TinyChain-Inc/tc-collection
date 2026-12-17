@@ -227,10 +227,10 @@ These are production validity checks, with no additional retained frontier or
 semaphore history.
 
 Native BTree and Table root GET handlers return a native view for a null key.
-`IntoView` acquires a transaction-consistent view. `CollectionProjection` consumes
-that view to stream typed logical items, while `IntoStream` encodes it. Both
-paths retain the transaction read permit and visible versions until completion,
-failure, or drop. BTree delegates
+`IntoView` acquires a transaction-consistent view. Native readers consume
+`RowView` or `TensorView` for logical rows and elements. `IntoStream` encodes
+those same views. Both paths retain the transaction read permit and visible
+versions until completion, failure, or drop. BTree delegates
 non-null slice arguments to its existing native slice behavior; no host-specific
 snapshot endpoint is required. Native creation and strict loading both delegate
 through `CollectionSchema` to the concrete owner. Creation awaits native cache

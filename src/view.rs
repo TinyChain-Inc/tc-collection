@@ -7,11 +7,10 @@ use crate::{
     Collection,
     btree::{BTree, BTreeSchema},
     table::{Table, TableSchema},
-    tensor::TensorView as NativeTensorView,
+    tensor::TensorView,
 };
 
 mod encode;
-pub mod projection;
 
 /// A fresh, transaction-consistent view of a collection's schema and logical rows.
 pub struct RowView<S> {
@@ -19,11 +18,18 @@ pub struct RowView<S> {
     rows: BoxStream<'static, TCResult<Value>>,
 }
 
+impl<S> RowView<S> {
+    /// Consume the view, retaining its read reservation in the row stream.
+    pub fn into_parts(self) -> (S, BoxStream<'static, TCResult<Value>>) {
+        (self.schema, self.rows)
+    }
+}
+
 /// The terminal view of a collection. Route execution returns `Collection`, not this type.
 pub enum CollectionView {
     BTree(RowView<BTreeSchema>),
     Table(RowView<TableSchema>),
-    Tensor(NativeTensorView),
+    Tensor(TensorView),
 }
 
 impl<Txn: crate::StorageContext> Collection<Txn> {

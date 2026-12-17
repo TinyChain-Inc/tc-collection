@@ -1,16 +1,18 @@
-//! Transaction-consistent Tensor streams prepared for encoding.
+//! Transaction-consistent Tensor streams for native reading and encoding.
 
 use destream::en;
-use futures::{StreamExt, TryStreamExt};
+use futures::{StreamExt, TryStreamExt, stream::BoxStream};
 use tc_error::TCResult;
 use tc_ir::IntoView;
 
-use super::super::{SparseElements, Tensor, TensorSchema};
 use super::{
     Schema, TensorItems, tensor_size,
     wire::{Contents, DenseBlocks},
 };
-use crate::StorageContext;
+use crate::{
+    StorageContext,
+    tensor::{SparseElements, Tensor, TensorSchema},
+};
 
 pub struct TensorView {
     schema: Schema,
@@ -28,7 +30,7 @@ impl<Txn: StorageContext> IntoView for Tensor<Txn> {
         tensor_size(shape)?;
         let schema = Schema::new(self.number_type(), shape.to_vec(), axis);
 
-        let contents = if axis.is_some() {
+        let contents = if schema.axis.is_some() {
             Contents::Sparse(
                 self.sparse_elements(txn.id())
                     .await
@@ -62,10 +64,8 @@ impl<'en> en::IntoStream<'en> for TensorView {
 
 impl TensorView {
     /// Open a cursor over the logical elements of this view.
-    pub(crate) fn into_elements(
-        self,
-        check: impl Fn() -> TCResult<()> + Send + 'static,
-    ) -> TensorItems {
+    /// Check the caller's scope between source items, including within a grouped read.
+    pub fn into_elements(self, check: impl Fn() -> TCResult<()> + Send + 'static) -> TensorItems {
         let Schema { dtype, shape, axis } = self.schema;
         match self.contents {
             Contents::Dense(blocks) => TensorItems::dense(
@@ -84,9 +84,9 @@ impl TensorView {
 }
 
 fn checked_elements<T: Send + 'static>(
-    rows: futures::stream::BoxStream<'static, TCResult<T>>,
+    rows: BoxStream<'static, TCResult<T>>,
     check: impl Fn() -> TCResult<()> + Send + 'static,
-) -> futures::stream::BoxStream<'static, TCResult<T>> {
+) -> BoxStream<'static, TCResult<T>> {
     futures::stream::try_unfold((rows, check), |(mut rows, check)| async move {
         check()?;
         let row = rows.try_next().await?;

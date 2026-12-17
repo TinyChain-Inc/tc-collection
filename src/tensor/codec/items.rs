@@ -53,7 +53,7 @@ impl TensorItems {
         }
     }
 
-    /// Validate a request to group elements using the retained Tensor dimensions and layout.
+    /// Validate a grouping request against the source's dimensions and layout.
     pub fn validate_iteration(
         shape: &[u64],
         axis: Option<usize>,
@@ -103,6 +103,7 @@ impl TensorItems {
             mut shape,
             source,
         } = self;
+
         Ok(match source {
             Source::Dense(values) if shape.len() == 1 => values.map_ok(TensorItem::Scalar).boxed(),
             Source::Dense(values) => dense_slices(values, shape.split_off(1), dtype, limit),

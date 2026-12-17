@@ -33,7 +33,7 @@ pub use table::Table;
 pub use tensor::{
     DenseBlock, TensorHeader, TensorItem, TensorItems, TensorReader, TensorRowDecoder,
 };
-pub use view::{CollectionView, projection};
+pub use view::{CollectionView, RowView};
 
 /// Host-local allocation for fresh literals and independent transaction-local values.
 ///
